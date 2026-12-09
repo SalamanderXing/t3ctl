@@ -1,0 +1,247 @@
+"""v0.8.0: what a month of agent usage asked for (Cactus transcripts, 27 Oct – 9 Dec 2026).
+
+Each test names the problem it pins: short `mcp:launch:` ids, a compact
+`status`, stall listing, list filters, background work after a turn
+ends, `set-model`, typed exit codes, `--help`/`--version`, `last` on a
+running turn. All against tests/fake_t3_server.py, no live T3.
+"""
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import time
+import unittest
+from datetime import datetime, timedelta, timezone
+
+from test_transport import CLI, TransportCase
+from fake_t3_server import normalise
+
+LAUNCH = 'mcp:launch:'
+DEEP = LAUNCH + 'b6a840737855e122eba5d968f7125fc8fab9b4fce8b9c45f55f9f2cc20439e28'
+TWIN = LAUNCH + 'b6a8ffff7855e122eba5d968f7125fc8fab9b4fce8b9c45f55f9f2cc20439e28'
+
+
+def stamp(minutes_ago):
+    return (datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+
+
+class UsageTest(TransportCase):
+    def setUp(self):
+        super().setUp()
+        self.env['T3CTL_TAG'] = '[test]'
+        # A [test] thread launched over MCP whose turn ended 40 min ago but still
+        # awaits a background command (T3 keeps it `waiting`), as on the box today.
+        self.deep = self.add_thread({
+            'id': DEEP, 'title': '[test] deep-mosasaur', 'updatedAt': stamp(40),
+            'runs': [{'id': 'run-deep', 'status': 'completed', 'userMessageId': 'deep-msg',
+                      'startedAt': stamp(50), 'completedAt': stamp(40)}],
+            'messages': [{'id': 'deep-msg', 'role': 'user', 'text': 'go', 'runId': 'run-deep', 'createdAt': stamp(50)},
+                         {'role': 'assistant', 'text': 'Started the suite in the background.', 'runId': 'run-deep',
+                          'createdAt': stamp(41)}],
+            'activity': [{'type': 'command_execution', 'runId': 'run-deep', 'updatedAt': stamp(45),
+                          'text': '$ bun test\nCommand running in background with ID: bg42x. Output is being written to: /tmp/x'}],
+            'pendingBackgroundTasks': [{'taskId': 'bg42x', 'kind': 'command', 'description': 'Run the full suite',
+                                        'awaited': True}]})
+
+    def add_thread(self, t):
+        t = normalise({'projectId': 'project', 'runtimeMode': 'approval-required', 'interactionMode': 'default',
+                       'modelSelection': {'instanceId': 'claudeAgent', 'model': 'claude-opus-5-5'}, **t})
+        self.server.state.threads[t['id']] = t
+        return t
+
+    def run_cli(self, *args, env=None):
+        return subprocess.run(['bash', CLI, *args], text=True, capture_output=True,
+                              env={**self.env, **(env or {})}, timeout=60)
+
+    def lines(self, out):
+        return [json.loads(line) for line in out.splitlines() if line.strip()]
+
+    # ---- 1. short ids ---------------------------------------------------------------
+    def test_short_id_finds_an_mcp_launch_thread(self):
+        out = self.run_cli('last', 'b6a84073', '--json')
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(json.loads(out.stdout)['threadId'], DEEP)
+        self.assertEqual(json.loads(self.run_cli('last', LAUNCH + 'b6a84073', '--json').stdout)['threadId'], DEEP)
+
+    def test_ambiguous_prefix_still_errors_and_names_the_candidates(self):
+        self.add_thread({'id': TWIN, 'title': '[test] twin', 'runs': []})
+        out = self.run_cli('show', 'b6a8')
+        self.assertEqual(out.returncode, 4)
+        self.assertIn("'b6a8' matches 2 threads", out.stderr)
+        self.assertIn(DEEP, out.stderr)
+        self.assertIn(TWIN, out.stderr)
+        self.assertEqual(self.run_cli('last', 'b6a84', '--json').returncode, 0)   # longer prefix: unique
+
+    def test_unknown_id_is_not_found_exit_3(self):
+        out = self.run_cli('show', 'feedbeef')
+        self.assertEqual(out.returncode, 3)
+        self.assertEqual(out.stderr.strip(), "t3ctl: no thread matches 'feedbeef' (t3ctl list)")
+
+    def test_resolution_reads_t3s_sqlite_index_instead_of_listing(self):
+        db = self.path / 'state-threads.sqlite'
+        with sqlite3.connect(db) as c:
+            c.execute('CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, title TEXT, '
+                      'archived_at TEXT, deleted_at TEXT)')
+            c.executemany('INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?)',
+                          [(DEEP, '[test] deep-mosasaur', None, None),
+                           (TWIN, 'deleted twin', None, '2026-12-01'), (LAUNCH + 'b6a8eeee', 'archived', '2026-12-01', None)])
+        before = len(self.server.state.dispatched)
+        calls = self.mcp_calls()
+        out = self.run_cli('last', 'b6a8', '--json', env={'T3CTL_DB': str(db)})
+        self.assertEqual(out.returncode, 0, out.stderr)   # deleted and archived rows are not candidates
+        self.assertEqual(json.loads(out.stdout)['threadId'], DEEP)
+        self.assertNotIn('t3_thread_list', self.mcp_calls()[len(calls):], 'resolved without listing every thread')
+        self.assertEqual(len(self.server.state.dispatched), before)
+
+    def mcp_calls(self):
+        return list(getattr(self.server.state, 'calls', []))
+
+    # ---- 2. status ------------------------------------------------------------------
+    def test_status_is_one_line_per_thread_with_what_it_waits_on(self):
+        out = self.run_cli('status', 'b6a84073', 'test-thread', 'nope1234')
+        self.assertEqual(out.returncode, 3, 'exit code of the first failed thread')
+        deep, plain, bad = self.lines(out.stdout)
+        self.assertEqual((deep['threadId'], deep['status'], deep['runStatus']), (DEEP, 'waiting', 'completed'))
+        self.assertEqual(deep['title'], '[test] deep-mosasaur')
+        [bg] = deep['background']
+        self.assertEqual((bg['taskId'], bg['kind'], bg['awaited'], bg['description']),
+                         ('bg42x', 'background-command', True, 'Run the full suite'))
+        self.assertAlmostEqual(bg['runningSeconds'], 45 * 60, delta=120)
+        self.assertTrue(deep['waiting'].startswith('Waiting · background-command · Run the full suite · 4'), deep['waiting'])
+        self.assertAlmostEqual(deep['turnAgeSeconds'], 50 * 60, delta=120)
+        self.assertAlmostEqual(deep['idleSeconds'], 41 * 60, delta=120)
+        self.assertTrue(deep['stalled'], 'no activity for 41 min ≥ the 30 min default')
+        self.assertEqual(deep['staleAfterSeconds'], 1800)
+        for key in ('turn', 'turnId', 'session', 'lastActivityAt', 'pendingApprovals', 'pendingUserInput', 'lastError', 'current'):
+            self.assertIn(key, deep)
+        self.assertEqual(plain['threadId'], 'test-thread')
+        self.assertFalse(plain['stalled'])          # idle thread: not active, so never stalled
+        self.assertEqual(bad, {'query': 'nope1234', 'threadId': None,
+                               'error': {'code': 'not_found', 'message': "no thread matches 'nope1234'", 'exit': 3}})
+        self.assertIn('nope1234', out.stderr)
+
+    def test_status_stale_threshold_and_foreground_item(self):
+        self.assertFalse(self.lines(self.run_cli('status', 'b6a84073', '--stale', '2h').stdout)[0]['stalled'])
+        self.deep['activity'].append({'type': 'command_execution', 'status': 'running', 'runId': 'run-deep',
+                                      'updatedAt': stamp(3), 'text': '$ bun run build'})
+        line = self.lines(self.run_cli('status', 'b6a84073').stdout)[0]
+        self.assertEqual(line['current']['type'], 'command_execution')
+        self.assertTrue(line['waiting'].startswith('Running · command · bun run build · '), line['waiting'])
+        self.assertFalse(line['stalled'])
+
+    def test_status_never_prints_nothing(self):
+        out = self.run_cli('status', 'nope1234')
+        self.assertEqual(out.returncode, 3)
+        self.assertEqual(self.lines(out.stdout)[0]['error']['code'], 'not_found')   # parseable even on failure
+
+    # ---- 3/4. stall listing, list filters ------------------------------------------------
+    def test_list_stale_lists_stuck_active_threads_only(self):
+        self.add_thread({'id': 'busy', 'title': '[test] busy', 'updatedAt': stamp(1),
+                         'runs': [{'id': 'r-busy', 'status': 'running', 'userMessageId': 'mb', 'startedAt': stamp(2)}],
+                         'messages': [{'id': 'mb', 'role': 'user', 'text': 'x', 'runId': 'r-busy', 'createdAt': stamp(1)}]})
+        out = self.run_cli('list', '--active', '--stale', '30m')
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual([l['threadId'] for l in self.lines(out.stdout)], [DEEP])
+        self.assertEqual([l['threadId'] for l in self.lines(self.run_cli('list', '--stale', '30m', '--tag').stdout)], [DEEP])
+        self.assertEqual(self.lines(self.run_cli('list', '--stale', '2h').stdout), [])
+
+    def test_list_tag_since_and_project_filters(self):
+        self.add_thread({'id': 'old-ours', 'title': '[test] old', 'updatedAt': stamp(60 * 24 * 5),
+                         'runs': [{'id': 'r-old', 'status': 'completed', 'userMessageId': 'mo'}]})
+        self.add_thread({'id': 'mine', 'title': 'not tagged', 'updatedAt': stamp(5),
+                         'runs': [{'id': 'r-m', 'status': 'completed', 'userMessageId': 'mm'}]})
+        self.server.state.projects = [{'id': 'project', 'title': 'repo', 'workspaceRoot': '/r', 'defaultModelSelection': None}]
+        ids = lambda *a: {r['id'] for r in self.lines(self.run_cli('list', '--unarchived', *a).stdout)}
+        self.assertEqual(ids('--tag', '--since', '2d'), {DEEP, 'test-thread'})   # test-thread: [test], updated now
+        self.assertEqual(ids('--since', '2d'), {DEEP, 'test-thread', 'mine'})
+        self.assertEqual(ids('--tag'), {DEEP, 'test-thread', 'old-ours'})
+        self.assertEqual(ids('--project', 'project', '--tag', '--since', '30m'), {'test-thread'})
+        self.assertEqual(self.run_cli('list', '--project', 'elsewhere').returncode, 3)   # unknown project
+        bad = self.run_cli('list', '--since', 'yesterday')
+        self.assertNotEqual(bad.returncode, 0)
+
+    def test_list_rows_keep_their_fields_and_show_background_work(self):
+        rows = {r['id']: r for r in self.lines(self.run_cli('list', '--unarchived').stdout)}
+        row = rows[DEEP]
+        for key in ('id', 'title', 'project', 'mode', 'session', 'turn', 'settled', 'snoozedUntil',
+                    'pendingApprovals', 'pendingUserInput', 'lastError', 'updatedAt'):
+            self.assertIn(key, row)
+        self.assertEqual((row['backgroundTasks'], row['watchingPullRequest']), (1, False))
+
+    # ---- 5/6. background work on say --model, set-model --------------------------------------
+    def test_say_model_on_a_busy_thread_says_what_is_still_running(self):
+        self.add_thread({'id': 'other-model', 'title': '[test] codex user', 'runs': [],
+                         'modelSelection': {'instanceId': 'codex', 'model': 'gpt-6.2-sol'}})
+        out = self.run_cli('say', 'b6a84073', 'next step', '--model', 'gpt-6.2-sol')
+        self.assertEqual(out.returncode, 9, out.stderr)
+        self.assertIn('still running background work', out.stderr)
+        self.assertIn('Run the full suite (background-command, 4', out.stderr)
+        self.assertEqual([c for c in self.server.state.dispatched if c['type'] == 'mcp.t3_thread_send'], [])
+
+    def test_set_model_prints_and_sets_the_selection_with_options(self):
+        out = self.run_cli('set-model', 'test-thread')
+        self.assertEqual(json.loads(out.stdout), {'instanceId': 'codex', 'model': 'test'})
+        out = self.run_cli('set-model', 'test-thread', 'claudeAgent', 'claude-opus-5-5', 'effort=high', 'fastMode=false')
+        self.assertEqual(out.returncode, 0, out.stderr)
+        expect = {'instanceId': 'claudeAgent', 'model': 'claude-opus-5-5',
+                  'options': [{'id': 'effort', 'value': 'high'}, {'id': 'fastMode', 'value': False}]}
+        self.assertEqual(json.loads(out.stdout), expect)
+        self.assertEqual(self.thread['modelSelection'], expect)
+        self.assertNotEqual(self.run_cli('set-model', 'test-thread', 'claudeAgent').returncode, 0)   # needs instance AND model
+        self.assertEqual(self.run_cli('set-model', 'b6a84073', 'codex', 'gpt-6.2-sol').returncode, 9)
+
+    # ---- 7. exit codes ----------------------------------------------------------------------
+    def test_cap_refusal_keeps_its_sentence_and_exits_5(self):
+        self.env['T3CTL_MAX_RUNNING'] = '2'   # deep-mosasaur (awaiting a background command) + this live turn
+        self.thread['title'] = '[test] task'
+        self.thread['runs'].append({'id': 'live', 'status': 'running', 'userMessageId': 'lm'})
+        self.server.state.projects = [{'id': 'project', 'title': 'repo', 'workspaceRoot': '/r', 'defaultModelSelection': None}]
+        out = self.run_cli('new', 'project', 'do things')
+        self.assertEqual(out.returncode, 5, out.stderr)
+        self.assertEqual(out.stderr.strip(), 't3ctl: 2 [test] turns already running (limit 2) — finish or interrupt one '
+                                             'first, or raise T3CTL_MAX_RUNNING')
+        js = self.run_cli('--json-errors', 'new', 'project', 'do things')
+        err = json.loads(js.stderr.strip().splitlines()[-1])['error']
+        self.assertEqual((err['code'], err['exit']), ('cap_full', 5))
+        self.assertIn('2 [test] turns already running (limit 2)', err['message'])
+
+    def test_moved_past_turn_exits_6(self):
+        out = self.run_cli('say', 'test-thread', 'x', '--expect-turn', 'some-older-turn')
+        self.assertEqual(out.returncode, 6)
+        self.assertIn('has moved past turn some-older-turn', out.stderr)
+
+    def test_unreachable_and_auth_exit_7_and_8(self):
+        out = self.run_cli('last', 'test-thread', env={'T3CTL_URL': 'http://127.0.0.1:9'})
+        self.assertEqual(out.returncode, 7, out.stderr)
+        js = self.run_cli('last', 'test-thread', env={'T3CTL_URL': 'http://127.0.0.1:9', 'T3CTL_JSON_ERRORS': '1'})
+        self.assertEqual(json.loads(js.stderr.strip().splitlines()[-1])['error']['code'], 'unreachable')
+        self.env['T3CTL_TOKEN_MODE'] = 'file'
+        self.env['T3CTL_MCP_TOKEN_FILE'] = str(self.path / 'missing.mcp')
+        self.assertEqual(self.run_cli('last', 'test-thread').returncode, 8)
+
+    # ---- 8. --help, --version, last on a running turn --------------------------------------
+    def test_every_command_prints_its_usage_on_help(self):
+        for cmd in ('list', 'status', 'set-model', 'say', 'new', 'show', 'last', 'watch', 'answer', 'slots',
+                    'interrupt', 'settle', 'approve', 'project', 'token'):
+            out = self.run_cli(cmd, '--help')
+            self.assertEqual(out.returncode, 0, (cmd, out.stderr))
+            self.assertIn(f't3ctl {cmd}', out.stdout, cmd)
+            self.assertNotIn('unknown flag', out.stderr)
+        self.assertEqual(self.run_cli('--version').stdout.strip(), 't3ctl 0.8.0')
+
+    def test_last_on_a_running_turn_says_it_is_running(self):
+        self.add_thread({'id': 'fresh', 'title': '[test] fresh',
+                         'runs': [{'id': 'r-fresh', 'status': 'running', 'userMessageId': 'mf'}],
+                         'messages': [{'id': 'mf', 'role': 'user', 'text': 'start', 'runId': 'r-fresh'}]})
+        out = self.run_cli('last', 'fresh')
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("current turn r-fresh is still running and has no assistant reply yet", out.stderr)
+        self.add_thread({'id': 'quiet', 'title': '[test] quiet',
+                         'runs': [{'id': 'r-q', 'status': 'completed', 'userMessageId': 'mq'}],
+                         'messages': [{'id': 'mq', 'role': 'user', 'text': 'start', 'runId': 'r-q'}]})
+        self.assertIn('has no assistant reply in its recent turns', self.run_cli('last', 'quiet').stderr)
+
+
+if __name__ == '__main__':
+    unittest.main()

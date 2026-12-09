@@ -96,6 +96,7 @@ ln -s "$ROOT/bin/t3-notify" "$TMP/bin/t3-notify"
 sqlite3 "$TMP/t3home/userdata/statev2.sqlite" <<'SQL'
 CREATE TABLE orchestration_v2_projection_runs(run_id TEXT PRIMARY KEY, thread_id TEXT, ordinal INTEGER, payload_json TEXT);
 CREATE TABLE orchestration_v2_projection_messages(message_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT, node_id TEXT, role TEXT NOT NULL, streaming INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, payload_json TEXT NOT NULL);
+CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL, archived_at TEXT, deleted_at TEXT, payload_json TEXT NOT NULL);
 SQL
 
 python3 "$ROOT/tests/fake_t3_server.py" --port "$PORT" --tokens-file "$TOKENS" --mcp-tokens-file "$MCP_TOKENS" \
@@ -406,6 +407,22 @@ out=$("$T3CTL" unsettle "$SEED_OTHER"); assert_contains "$out" '"op":"unsettle"'
 "$T3CTL" list | grep -q "$SEED_OTHER" || fail "an unsettled thread must return to the bare list"
 assert_contains "$(jq -c '[.[] | select(.type=="mcp.t3_thread_organize") | .action]' "$STATE")" '"settle","unsettle"' "settle/unsettle go over MCP"
 ok "list/show/search/settle"
+
+# ---- 7b. v0.8.0: status, short ids, set-model, exit codes, --help ---------
+set +e; out=$("$T3CTL" status "${SEED_BG_WAIT:0:8}" "$SEED_PR_WATCH" nope-nope 2>/dev/null); rc=$?; set -e
+[ "$rc" = 3 ] || fail "status with an unknown thread exits 3 (got $rc)"
+[ "$(wc -l <<<"$out")" = 3 ] || fail "status prints one line per thread, failures included: $out"
+jq -se '.[0].background | any(.taskId == "command:bun-test-7f3a" and .awaited)' <<<"$out" >/dev/null || fail "status lists the awaited background task: $out"
+jq -se '.[1].waiting | startswith("Waiting · pull-request-watch")' <<<"$out" >/dev/null || fail "status says a PR-watch wait: $out"
+jq -se '.[2].error.code == "not_found" and .[2].error.exit == 3' <<<"$out" >/dev/null || fail "a failed thread is an error line: $out"
+"$T3CTL" list --active --stale 1s --tag | jq -se 'map(.threadId) | index("'"$SEED_BG_WAIT"'") != null' >/dev/null || fail "list --stale lists a quiet active thread"
+"$T3CTL" set-model "$SEED_OURS" | jq -e '.instanceId == "claudeAgent"' >/dev/null || fail "set-model with only a thread prints its selection"
+"$T3CTL" set-model "$SEED_OURS" claudeAgent claude-opus-5-5 effort=high | jq -e '.options == [{"id":"effort","value":"high"}]' >/dev/null || fail "set-model sets options"
+set +e; err=$("$T3CTL" --json-errors show no-such-thread 2>&1 >/dev/null); rc=$?; set -e
+[ "$rc" = 3 ] && jq -e '.error.code == "not_found"' <<<"$err" >/dev/null || fail "--json-errors: not_found, exit 3 (rc $rc): $err"
+"$T3CTL" status --help | grep -q "t3ctl status <thread>" || fail "status --help prints its usage"
+[ "$("$T3CTL" --version)" = "t3ctl 0.8.0" ] || fail "--version"
+ok "status (batch, background work, error lines), list --stale, set-model, exit codes, --help/--version"
 
 # ---- 8. project add (idempotent) --------------------------------------------
 out=$("$T3CTL" project add "$TMP" --title scratch); assert_contains "$out" '"created":true' "project add creates"

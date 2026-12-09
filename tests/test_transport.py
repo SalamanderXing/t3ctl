@@ -20,7 +20,9 @@ CLI = os.environ.get('T3CTL_TEST_BIN', str(ROOT / 'bin/t3ctl'))
 MCP = str(Path(CLI).parent / 't3-mcp')
 
 
-class TransportTest(unittest.TestCase):
+class TransportCase(unittest.TestCase):
+    """A fake T3 (HTTP + /mcp) with one seeded thread, and helpers to run the CLI against it."""
+
     def setUp(self):
         (ROOT / 'tmp').mkdir(exist_ok=True)
         self.temp = tempfile.TemporaryDirectory(dir=ROOT / 'tmp')
@@ -97,6 +99,9 @@ class TransportTest(unittest.TestCase):
     def request(self, rid='input-1', status='pending'):
         return {'id': rid, 'kind': 'user_input', 'status': status, 'runId': 'old', 'questions': self.QUESTIONS}
 
+
+
+class TransportTest(TransportCase):
     def test_large_watch_response(self):
         self.thread['messages'] = [{'role': 'assistant', 'text': 'result ' * 50000, 'runId': 'old'}]
         out = self.cli('watch', 'test-thread', '--timeout', '0')

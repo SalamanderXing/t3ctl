@@ -3,7 +3,7 @@ name: t3
 # NOTE: the skill INDEX truncates this to ~64 chars — trigger words first;
 # everything after "reply." is only read once the skill is opened.
 description: t3, T3 Code coding sessions: start, watch, approve, reply. Drive the user's coding-agent threads on the devbox via t3ctl. Use when the user says t3/t3code, wants a coding task kicked off in a repo, asks what a session is doing, or wants to approve/deny what one is asking.
-version: 1.1.0
+version: 1.2.0
 prerequisites:
   commands: [t3ctl]
 metadata:
@@ -24,6 +24,10 @@ parse it, don't paste it raw at the user.
 t3ctl projects                       # what projects exist
 t3ctl models                         # model choices usable with --model
 t3ctl list [--unarchived|--active|--all]  # threads + status (JSONL); bare = the inbox (unsettled)
+     [--tag] [--project P] [--since 2d]  # only tagged / one project / recently updated: much faster
+t3ctl status <thread>... [--stale 30m]  # what each thread is doing NOW, one JSON line each (below)
+t3ctl list --active --stale 30m      # the stuck ones: active, no activity for 30m (status lines)
+t3ctl set-model <thread> [<instanceId> <model> [opt=value ...]]   # e.g. claudeAgent claude-opus-5-5 effort=high
 t3ctl new <project> "<prompt>" [--title T] [--plan] [--model M] [--dispatch-id ID]
 t3ctl say <thread> --prompt-file <path|-> --expect-turn <turnId> [--execute] [--model M]   # follow-up turn
 t3ctl last <thread> [--json]         # latest assistant reply, full, plain text (--json adds turnId)
@@ -39,10 +43,20 @@ t3ctl approve <thread> <requestId> [accept|acceptForSession|acceptAlways|decline
 t3ctl interrupt|stop|rm <thread>     # only on threads YOU created
 ```
 
-`<thread>`/`<project>` take a full id, unique id prefix, or project title.
-Piped output is never truncated (no `T3CTL_TEXT_CAP` needed).
+`<thread>`/`<project>` take a full id, unique id prefix, or project title; for
+`mcp:launch:<64 hex>` threads the hex alone works (`t3ctl status b6a84073`). An
+ambiguous prefix exits 4 and lists the candidates. `t3ctl <cmd> --help` prints
+that command's usage. Piped output is never truncated (no `T3CTL_TEXT_CAP` needed).
 
-Two habits to drop, because t3ctl does them better:
+Exit codes (branch on these, not on the English): 3 not found, 4 ambiguous id,
+5 running cap full, 6 moved past `--expect-turn`, 7 T3 unreachable, 8 credential,
+9 busy (a model change would end the thread's background work), 1 anything else.
+`--json-errors` (first argument) also writes `{"error":{"code","exit","message"}}` to stderr.
+
+Three habits to drop, because t3ctl does them better:
+- **Checking state:** `t3ctl status <id> [<id>…]` instead of `show -n 0 | jq`,
+  `last --json | jq .turnId` or a `for` loop. A thread that fails gives its own
+  `{"query","error"}` line; the others still print.
 - **Reading a reply:** `t3ctl last <thread>` prints the latest assistant reply
   whole, as plain text (`--json` adds the `turnId` for `--expect-turn`). Never
   pipe `show` into `python`/`jq` to dig a reply out.
@@ -237,7 +251,12 @@ create the hermes cron yourself and tell the user what you scheduled.
   Only when the default is approval-required and the user explicitly asks
   for an unattended thread do you add `--full-access`.
 - One thread per task; don't retry a failed `new` in a loop (there is a
-  running-threads cap and it exists to stop exactly that).
+  running-threads cap and it exists to stop exactly that). When `new` is
+  refused because the cap is full (exit 5) and the work cannot wait, send the
+  brief with `say` into an IDLE tagged thread that has finished its own task
+  (`t3ctl status <id>`: `active` false). Start the message by saying the
+  previous task is done and this is a new task on a fresh branch from the base
+  branch. Never use an active thread or one of the user's own threads for this.
 - `t3ctl` errors are actionable: 401 → rotate the token (the error says how:
   `systemctl start t3-token-renew` on a devbox, `t3ctl token renew` in a
   container) and retry; connection refused → `systemctl status t3` and `df -h /` (a full
@@ -260,3 +279,36 @@ Two different questions — use the right filter:
 
 For one thread's story: `t3ctl show <id> -n 4`. Summarize; include
 `lastError` if set. For just its latest reply: `t3ctl last <id>`.
+
+## Is it working, done, or stuck? (`status`)
+
+`t3ctl status <id>…` (or `list --active --stale 30m` for every stuck one) gives
+per thread: `status` (T3's: running / waiting / completed …), `turn` + `turnId`,
+`runStatus` (the turn's run), `turnAgeSeconds`, `lastActivityAt` + `idleSeconds`
+(the newest timeline item, not just `updatedAt`), `current` (a foreground
+command still running), `waitingOn` + `waiting` (what the app shows as
+"Waiting · <command> · 58m": background commands, monitors, a PR watch, an
+approval, a question), `background` (every pending background task with its
+runtime), pending requests, `lastError`, and `stalled` (active, and no new
+activity for `--stale`, default 30m).
+
+- `runStatus: completed` with `status: waiting` and a `background` entry means
+  the reply is in but the work is not: a background command is still running.
+  Do not call it done; do not call it stuck either while it is young.
+- `stalled: true` is the signal to look: read `waiting`, then clear what it
+  waits on (shared browser or GPU queue, CI, an approval) or tell the user.
+  Never call the same waiting state normal twice.
+- T3 reports no process id, CPU or memory for background work: when you need
+  to know whether that command is burning CPU or hung, `pgrep -fa` the command
+  `waiting` names.
+- `last` on a turn still running with no reply says so ("still running and has
+  no assistant reply yet"); that is not an error in the thread.
+- A model switch while background work runs is refused (exit 9) and names what
+  is running. Switch at the turn boundary, after it finishes.
+
+## Changing t3ctl itself
+
+t3ctl lives in `SalamanderXing/t3ctl`. Improve it there, with tests, never by
+editing installed copies or forking the script. Order work by usage evidence:
+`references/t3ctl-usage-audit.md` shows how to mine real calls. Before building
+on a T3 read, check what it returns for a live thread.

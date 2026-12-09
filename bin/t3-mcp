@@ -24,6 +24,15 @@ printed (latestTurn, session, hasPendingApprovals, …).
                                              and, for runs that ended, their final reply/error;
                                              --children counts active child threads (t3-events follow)
   t3-mcp search QUERY [--limit N]            t3_thread_search + each match's updatedAt
+  t3-mcp resolve Q                           {"threadId": …}: a full id, or a unique prefix of
+                                             one (mcp:launch: may be left out); refuses with
+                                             not_found / ambiguous (+ candidates)
+  t3-mcp status [--stale S] Q…               one line per thread: state, turn age, last
+                                             activity, what it waits on, background tasks,
+                                             pending requests, stalled; a failed thread is
+                                             {"query", "error": {code, message}}, not an abort
+  t3-mcp stale [--stale S] [--title-prefix T] [--project P]
+                                             status lines of the active threads that are stalled
   t3-mcp scopes ACCESS                       the scopes an MCP sign-in at ACCESS carries
   t3-mcp required-tools                      the tools t3ctl calls (comma-separated)
   t3-mcp oauth-mint --access A --client-name N  < pairing-code
@@ -31,7 +40,9 @@ printed (latestTurn, session, hasPendingApprovals, …).
 
 Env: T3CTL_URL (default http://127.0.0.1:3773), T3CTL_MCP_BEARER (an
 `mcp-client` session token; other sessions are refused by /mcp),
-T3CTL_MCP_TIMEOUT (seconds per request, default 60).
+T3CTL_MCP_TIMEOUT (seconds per request, default 60), T3CTL_DB (T3's
+statev2.sqlite, read-only: resolves id prefixes without listing every thread;
+optional, a listing is the fallback).
 
 Exit codes: 0 ok; 2 the tool refused (stderr: {"code", "message"}, T3's typed
 OrchestratorMcpFailure); 3 transport/auth (stderr names the HTTP status and
@@ -41,15 +52,21 @@ from __future__ import annotations
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
+from pathlib import Path
+import re
 import secrets
+import sqlite3
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
+VERSION = "0.8.0"
 PROTOCOL = "2025-06-18"   # Effect's MCP transport answers 400 without the header after initialize
 ACTIVE = ("preparing", "queued", "starting", "running", "waiting")
 PAGE = 100                # t3_thread_list / t3_thread_read page maximum
@@ -63,9 +80,12 @@ RUNLESS_WINDOW = 100      # V1-imported messages (no run) shown from the last N 
 
 
 class ToolFailure(Exception):
-    def __init__(self, code, message):
+    def __init__(self, code, message, **extra):
         super().__init__(f"{code}: {message}")
-        self.code, self.message = code, message
+        self.code, self.message, self.extra = code, message, extra
+
+    def as_json(self):
+        return {"code": self.code, "message": self.message, **self.extra}
 
 
 class Transport(Exception):
@@ -147,7 +167,7 @@ class Mcp:
         if self.session is not None or self.server is not None:
             return
         result = self._rpc("initialize", {"protocolVersion": PROTOCOL, "capabilities": {},
-                                          "clientInfo": {"name": "t3ctl", "version": "0.6.0"}})
+                                          "clientInfo": {"name": "t3ctl", "version": VERSION}})
         self.version = result.get("protocolVersion") or PROTOCOL
         self.server = result.get("serverInfo") or {}
         self._post({"jsonrpc": "2.0", "method": "notifications/initialized"})
@@ -575,6 +595,10 @@ def threads(mcp, opts):
             args[key] = opts[key]
     limit = opts.get("limit")
     model = opts.get("model")
+    since = opts.get("since")                 # epoch seconds: only threads updated at or after it
+    prefix = opts.get("titlePrefix")
+    if prefix and not args.get("titleContains"):
+        args["titleContains"] = prefix        # server-side narrowing; the prefix itself is checked below
     first = mcp.call("t3_thread_list", {**args, "cursor": 0})
     rows = list(first.get("threads", []))
 
@@ -582,7 +606,19 @@ def threads(mcp, opts):
         sel_model, inst = t.get("model"), t.get("providerInstanceId")
         return model in (sel_model, inst, f"{inst}:{sel_model or ''}")
 
-    if model is not None:
+    def older(page):
+        stamps = [x for x in (parse_ts(t.get("updatedAt")) for t in page) if x is not None]
+        return bool(stamps) and min(stamps) < since
+
+    if since is not None and model is None:
+        # newest first: stop at the first page that reaches back past `since`
+        page_rows, cursor = rows, first.get("nextCursor")
+        while cursor is not None and not older(page_rows) and (limit is None or len(rows) < limit):
+            page = mcp.call("t3_thread_list", {**args, "cursor": cursor})
+            page_rows = page.get("threads", [])
+            rows += page_rows
+            cursor = page.get("nextCursor")
+    elif model is not None:
         # newest first, so the first page holding a match holds the most recent one
         cursor = first.get("nextCursor")
         while not any(matches(t) for t in rows) and cursor is not None:
@@ -611,6 +647,10 @@ def threads(mcp, opts):
         if t["threadId"] not in seen:
             seen.add(t["threadId"])
             out.append(thread_from_list(t))
+    if prefix:
+        out = [t for t in out if (t.get("title") or "").startswith(prefix)]
+    if since is not None:
+        out = [t for t in out if (parse_ts(t.get("updatedAt")) or 0) >= since]
     out.sort(key=lambda t: t.get("updatedAt") or "", reverse=True)
     if limit is not None:
         out = out[:limit]
@@ -638,6 +678,259 @@ def threads(mcp, opts):
         with ThreadPoolExecutor(max_workers=8) as pool:
             list(pool.map(enrich, todo))
     return out
+
+
+# ---- id resolution, status ---------------------------------------------------
+
+LAUNCH_PREFIX = "mcp:launch:"   # what T3 names threads launched over MCP (every t3ctl `new`)
+
+
+def parse_ts(value):
+    """ISO-8601 (T3's `…Z`) → epoch seconds, or None."""
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def iso(epoch):
+    return None if epoch is None else datetime.fromtimestamp(epoch, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+DURATION = re.compile(r"^(\d+(?:\.\d+)?)([smhd]?)$")
+
+
+def seconds(text):
+    """`90`, `90s`, `30m`, `2h`, `1d` → seconds."""
+    m = DURATION.match(str(text).strip())
+    if not m:
+        raise ValueError(f"not a duration: {text!r} (use e.g. 90s, 30m, 2h, 1d)")
+    return float(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+
+
+def since_epoch(text, now=None):
+    """--since: a duration back from now, or an ISO date/time."""
+    try:
+        return (now or time.time()) - seconds(text)
+    except ValueError:
+        epoch = parse_ts(text if "T" in str(text) else f"{text}T00:00:00Z")
+        if epoch is None:
+            raise ValueError(f"--since takes a duration (30m, 2d) or an ISO date/time, got {text!r}")
+        return epoch
+
+
+def prefixes(q):
+    return [q] if q.startswith(LAUNCH_PREFIX) else [q, LAUNCH_PREFIX + q]
+
+
+def db_candidates(q):
+    """Unarchived threads whose id starts with q (or mcp:launch:q), from T3's
+    SQLite through the primary-key index: milliseconds, where a listing reads
+    every thread. None when the database is not readable here; the caller lists
+    then, and also when nothing matched."""
+    path = os.environ.get("T3CTL_DB")
+    if not path or os.environ.get("T3CTL_RESOLVE_DB") == "0" or not os.path.isfile(path):
+        return None
+    try:
+        db = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+        try:
+            found = {}
+            for p in prefixes(q):
+                for tid, title in db.execute(
+                        "SELECT thread_id, title FROM orchestration_v2_projection_threads "
+                        "WHERE thread_id >= ? AND thread_id < ? AND deleted_at IS NULL AND archived_at IS NULL "
+                        "LIMIT 1000", (p, p + "\U0010ffff")):
+                    found[tid] = title
+            return sorted(found.items())
+        finally:
+            db.close()
+    except sqlite3.Error:
+        return None
+
+
+def list_candidates(mcp, q):
+    forms = prefixes(q)
+    return sorted({(t["id"], t["title"]) for t in threads(mcp, {"all": True})
+                   if any(t["id"].startswith(f) for f in forms)})
+
+
+def resolve(mcp, q):
+    """A full thread id, or a unique prefix of one; `mcp:launch:` may be left
+    out, so `b6a84073` finds `mcp:launch:b6a84073…`. Ambiguous refuses and names
+    the candidates; resolution never guesses."""
+    if not q:
+        raise ToolFailure("not_found", "empty thread id")
+    try:
+        return detail(mcp, q)["thread"]["threadId"]
+    except ToolFailure as e:
+        if e.code != "thread_not_found":
+            raise
+    found = db_candidates(q)
+    if not found:
+        # No DB here, or no match in it: list. A miss is rare (a typo) and the DB
+        # could be another T3's; the listing is what this server itself says.
+        found = list_candidates(mcp, q)
+    if not found:
+        raise ToolFailure("not_found", f"no thread matches '{q}'")
+    if len(found) > 1:
+        raise ToolFailure("ambiguous", f"'{q}' matches {len(found)} threads",
+                          candidates=[{"id": tid, "title": title} for tid, title in found[:20]])
+    return found[0][0]
+
+
+TAIL_ITEMS = 100          # activity items read from the end of the timeline
+START_SCAN = 400          # how far back a background task's start is looked for
+STALE_DEFAULT = 1800      # --stale default: 30 minutes
+
+
+def task_kind(task):
+    if is_pr_watch(task):
+        return "pull-request-watch"
+    kind = task.get("kind") if isinstance(task, dict) else None
+    return {"command": "background-command", "monitor": "monitor"}.get(kind, kind or "background-task")
+
+
+def mentions(item, task_id):
+    """The timeline item that started a background task names its id: `… in
+    background with ID: <id>` (a command) or `{"taskId":"<id>",…}` (a monitor)."""
+    return item.get("type") in ("command_execution", "dynamic_tool", "tool_call", "mcp_tool_call") and task_id in (item.get("text") or "")
+
+
+def ago(since, now):
+    return None if since is None else max(0, round(now - since))
+
+
+def human(secs):
+    if secs is None:
+        return None
+    if secs < 90:
+        return f"{secs}s"
+    if secs < 5400:
+        return f"{round(secs / 60)}m"
+    if secs < 172800:
+        return f"{secs / 3600:.1f}h"
+    return f"{secs / 86400:.1f}d"
+
+
+def thread_status(mcp, q, stale=STALE_DEFAULT, now=None, resolved=False):
+    """What a thread is doing now, in one object — what agents piped `show -n 0`
+    / `last --json` through jq for, plus what the T3 app shows as `Waiting · <x> · 58m`.
+
+    T3 reports a background task's description, kind and whether the turn
+    awaits it, but no process id, CPU or memory: none is reported here.
+    `startedAt` of a task is the first timeline item naming it (best effort:
+    null when that item is more than START_SCAN items back)."""
+    now = now or time.time()
+    tid = q if resolved else resolve(mcp, q)
+    d = detail(mcp, tid)
+    raw = d["thread"]
+    thread = add_pending(mcp, thread_from_detail(raw))
+    runs = sorted(d.get("recentRuns") or [], key=lambda r: r.get("ordinal", 0))
+    run = runs[-1] if runs else None
+    turn = thread["latestTurn"] or {}
+    if turn.get("state") in ("error", "interrupted"):
+        add_last_error(mcp, thread)
+    tasks = [t for t in raw.get("pendingBackgroundTasks") or [] if isinstance(t, dict)]
+    wanted = {t["taskId"] for t in tasks if t.get("taskId") and not is_pr_watch(t)}
+    starts = {}
+
+    def enough(items):
+        for i in items:
+            for task_id in wanted:
+                if task_id not in starts and mentions(i, task_id):
+                    starts[task_id] = parse_ts(i.get("updatedAt"))
+        return wanted <= starts.keys() or len(items) >= START_SCAN
+
+    items = scan(mcp, tid, raw.get("itemCount", 0), "activity", enough, cap=2000, window=TAIL_ITEMS) \
+        if raw.get("itemCount") else []
+    tail = items[-TAIL_ITEMS:]
+    stamps = [x for x in (parse_ts(i.get("updatedAt")) for i in tail) if x is not None]
+    last_activity = max(stamps) if stamps else parse_ts(raw.get("updatedAt"))
+    current = None
+    live = [i for i in tail if i.get("status") in ("running", "inProgress", "in_progress", "pending")
+            and i.get("type") not in ("assistant_message", "user_message", "reasoning")]
+    if live:
+        i, since = live[-1], parse_ts(live[-1].get("updatedAt"))
+        current = {"type": i.get("type"), "text": (i.get("text") or "")[:300] or None,
+                   "since": iso(since), "seconds": ago(since, now)}
+    background = []
+    for t in tasks:
+        since = starts.get(t.get("taskId"))
+        background.append({"taskId": t.get("taskId"), "kind": task_kind(t), "awaited": bool(t.get("awaited")),
+                           "description": (t.get("description") or "")[:300] or None,
+                           "startedAt": iso(since), "runningSeconds": ago(since, now)})
+    waiting_on = [b for b in background if b["awaited"] or b["kind"] == "pull-request-watch"]
+    waiting_on = [{"kind": b["kind"], "description": b["description"], "since": b["startedAt"],
+                   "seconds": b["runningSeconds"]} for b in waiting_on]
+    if thread["hasPendingApprovals"]:
+        waiting_on.insert(0, {"kind": "approval", "description": None, "since": None, "seconds": None})
+    if thread["hasPendingUserInput"]:
+        waiting_on.insert(0, {"kind": "user-input", "description": None, "since": None, "seconds": None})
+    if raw.get("blockedOnThreadWait"):
+        waiting_on.append({"kind": "thread-wait", "description": None, "since": None, "seconds": None})
+    if current:
+        text = current["text"] or ""
+        waiting_on.insert(0, {"kind": "command" if current["type"] == "command_execution" else current["type"],
+                              "description": text[2:] if text.startswith("$ ") else text or None,
+                              "since": current["since"], "seconds": current["seconds"], "foreground": True})
+    active = raw.get("status") in ACTIVE or bool(raw.get("activeRunId")) or raw.get("pendingRequestCount", 0) > 0
+    idle = ago(last_activity, now)
+    started = parse_ts((run or {}).get("startedAt") or (run or {}).get("requestedAt"))
+    first = waiting_on[0] if waiting_on else None
+    summary = None
+    if first and active:
+        summary = " · ".join(x for x in ("Running" if first.get("foreground") else "Waiting", first["kind"], (first["description"] or "").split("\n")[0][:80] or None,
+                                         human(first["seconds"])) if x)
+    return {"threadId": tid, "title": raw.get("title"), "link": raw.get("link"),
+            "status": raw.get("status"), "session": thread["session"]["status"],
+            "turn": turn.get("state") or "none", "turnId": turn.get("turnId"),
+            "runStatus": (run or {}).get("status"),
+            "turnStartedAt": iso(started), "turnAgeSeconds": ago(started, now),
+            "turnCompletedAt": (run or {}).get("completedAt"),
+            "lastActivityAt": iso(last_activity), "idleSeconds": idle,
+            "current": current, "waitingOn": waiting_on, "waiting": summary, "background": background,
+            "pendingApprovals": thread["hasPendingApprovals"], "pendingUserInput": thread["hasPendingUserInput"],
+            "pendingRequestCount": raw.get("pendingRequestCount", 0),
+            "lastError": thread["session"].get("lastError"),
+            "active": active, "stalled": bool(active and idle is not None and idle >= stale),
+            "staleAfterSeconds": round(stale)}
+
+
+def failure_of(exc):
+    if isinstance(exc, ToolFailure):
+        code = {"thread_not_found": "not_found"}.get(exc.code, exc.code)
+        return {"code": code, "message": exc.message, **exc.extra}
+    if isinstance(exc, Transport):
+        text = str(exc)
+        return {"code": "auth" if text.startswith(("HTTP 401", "HTTP 403")) else "unreachable", "message": text}
+    return {"code": "protocol", "message": str(exc)}
+
+
+def statuses(mcp, queries, stale=STALE_DEFAULT, resolved=False):
+    """thread_status for several threads in parallel, in argument order; a
+    failure becomes that thread's {"query", "error"} line, not the batch's."""
+    now = time.time()
+
+    def one(q):
+        m = Mcp(mcp.base, mcp.token, mcp.timeout)
+        try:
+            return thread_status(m, q, stale, now, resolved)
+        except (ToolFailure, Transport, Protocol) as e:
+            return {"query": q, "threadId": q if resolved else None, "error": failure_of(e)}
+        finally:
+            m.close()
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        return list(pool.map(one, queries))
+
+
+def stale_threads(mcp, opts, stale=STALE_DEFAULT):
+    """`list --stale`: the active threads (running, waiting, or holding a request) with no new activity for `stale`."""
+    base = {k: v for k, v in opts.items() if k in ("project", "titlePrefix")}
+    rows = attention(mcp, {**base, "all": not base.get("project")})
+    out = statuses(mcp, [t["id"] for t in rows], stale, resolved=True)
+    return [r for r in out if r.get("error") or r.get("stalled")]
 
 
 # ---- OAuth (credential minting) ---------------------------------------------
@@ -730,6 +1023,12 @@ def main(argv):
             return _usage("usage: t3-mcp scopes ACCESS")
         print(" ".join(scopes(argv[0])))
         return 0
+    if cmd == "since":   # list --all --since: the cut-off as ISO, no MCP call
+        try:
+            print(json.dumps({"since": iso(since_epoch(argv[0]))}))
+        except (IndexError, ValueError) as e:
+            return _usage(str(e))
+        return 0
     if cmd == "required-tools":
         print(",".join(REQUIRED_TOOLS))
         return 0
@@ -766,7 +1065,10 @@ def main(argv):
                                  "--statuses": ("statuses", True), "--settled": ("settled", True),
                                  "--title-contains": ("titleContains", True), "--limit": ("limit", True),
                                  "--model": ("model", True), "--enrich": ("enrich", False),
-                                 "--attention": ("attention", False)})
+                                 "--attention": ("attention", False), "--title-prefix": ("titlePrefix", True),
+                                 "--since": ("since", True)})
+            if "since" in f:
+                f["since"] = since_epoch(f["since"])
             if "statuses" in f:
                 f["statuses"] = [s for s in f["statuses"].split(",") if s]
             if "settled" in f:
@@ -782,6 +1084,23 @@ def main(argv):
             out = search(mcp, rest[0], int(f.get("limit", 20)))
         elif cmd == "run-of-message":
             out = run_of_message(mcp, argv[0], argv[1])
+        elif cmd == "resolve":
+            if len(argv) != 1:
+                return _usage("usage: t3-mcp resolve Q")
+            out = {"threadId": resolve(mcp, argv[0])}
+        elif cmd in ("status", "stale"):
+            f, rest = _flags(argv, {"--stale": ("stale", True), "--title-prefix": ("titlePrefix", True),
+                                    "--project": ("project", True)})
+            stale = seconds(f["stale"]) if "stale" in f else STALE_DEFAULT
+            if cmd == "status":
+                if not rest:
+                    return _usage("usage: t3-mcp status [--stale S] Q…")
+                lines = statuses(mcp, rest, stale)
+            else:
+                lines = stale_threads(mcp, f, stale)
+            for line in lines:
+                print(json.dumps(line, ensure_ascii=False))
+            return 0
         elif cmd == "run-origins":
             f, rest = _flags(argv, {"--after": ("after", True), "--after-message": ("message", True),
                                     "--cap": ("cap", True), "--children": ("children", False),
@@ -795,7 +1114,7 @@ def main(argv):
         print(json.dumps(out, ensure_ascii=False))
         return 0
     except ToolFailure as e:
-        print(json.dumps({"code": e.code, "message": e.message}), file=sys.stderr)
+        print(json.dumps(e.as_json()), file=sys.stderr)
         return 2
     except Transport as e:
         print(f"t3-mcp: {e}", file=sys.stderr)

@@ -34,7 +34,7 @@ T3RPC=$(dirname "${BASH_SOURCE[0]}")/t3-rpc
 
 token() {
   if [ ! -s "$TOKEN_FILE" ]; then
-    [ "$TOKEN_MODE" = self ] || die "cannot read $TOKEN_FILE (root only; mint with: systemctl start t3-token-renew)"
+    [ "$TOKEN_MODE" = self ] || err auth 8 "cannot read $TOKEN_FILE (root only; mint with: systemctl start t3-token-renew)"
     mint_token rpc "" || die "could not mint a t3 session token"
   fi
   tr -d ' \t\n' < "$TOKEN_FILE"
@@ -42,10 +42,10 @@ token() {
 
 api() { # api METHOD PATH [JSON_BODY]
   local method=$1 path=$2 body=${3:-} out code resp tok
-  tok=$(token) || exit 1
+  tok=$(token) || exit $?
   local args=(-sS -m 60 -X "$method" -H "$PROTO_HDR" -w $'\n%{http_code}')
   [ -n "$body" ] && args+=(-H "Content-Type: application/json" --data-binary @-)
-  out=$(printf '%s' "$body" | curl "${args[@]}" -H @<(auth_hdr "$tok") "$BASE$path") || die "cannot reach t3 at $BASE — is the t3 server up? (a full disk presents exactly like this: check df -h)"
+  out=$(printf '%s' "$body" | curl "${args[@]}" -H @<(auth_hdr "$tok") "$BASE$path") || err unreachable 7 "cannot reach t3 at $BASE — is the t3 server up? (a full disk presents exactly like this: check df -h)"
   code=${out##*$'\n'}
   resp=${out%$'\n'*}
   if { [ "$code" = 401 ] || [ "$code" = 403 ]; } && [ "$TOKEN_MODE" = self ] && [ "${_T3CTL_RETRIED:-0}" = 0 ]; then
@@ -57,7 +57,7 @@ api() { # api METHOD PATH [JSON_BODY]
   if [ "$code" != 200 ]; then
     echo "$resp" | head -c 600 >&2; echo >&2
     case $code in
-      401|403) if [ "$TOKEN_MODE" = self ]; then die "HTTP $code — token expired or revoked; run: t3ctl token renew"; else die "HTTP $code — token expired or revoked; run: systemctl start t3-token-renew"; fi ;;
+      401|403) if [ "$TOKEN_MODE" = self ]; then err auth 8 "HTTP $code — token expired or revoked; run: t3ctl token renew"; else err auth 8 "HTTP $code — token expired or revoked; run: systemctl start t3-token-renew"; fi ;;
       *) die "HTTP $code from $method $path (if this started after a T3_VERSION bump, the internal API changed — run t3ctl contract-check, see docs/COMPAT.md)" ;;
     esac
   fi
@@ -66,7 +66,7 @@ api() { # api METHOD PATH [JSON_BODY]
 
 rpc() { # rpc METHOD JSON_PAYLOAD → success value; one call over /ws (bin/t3-rpc)
   local method=$1 payload=$2 tok out rc
-  tok=$(token) || exit 1
+  tok=$(token) || exit $?
   out=$(printf '%s' "$payload" | T3CTL_URL="$BASE" T3CTL_BEARER="$tok" "$T3RPC" "$method" 2>&1); rc=$?
   if [ $rc -eq 3 ] && [[ $out == *"HTTP 401"* || $out == *"HTTP 403"* ]] && [ "$TOKEN_MODE" = self ] && [ "${_T3CTL_RETRIED:-0}" = 0 ]; then
     mint_token rpc "$tok" || die "RPC refused and re-minting a session failed"
@@ -76,7 +76,7 @@ rpc() { # rpc METHOD JSON_PAYLOAD → success value; one call over /ws (bin/t3-r
   case $rc in
     0) printf '%s' "$out";;
     2) die "$method was rejected: $(head -c 600 <<<"$out")";;
-    3) die "cannot reach t3's WebSocket RPC at $BASE: $out (HTTP 426 = protocol mismatch after a T3_VERSION bump — run t3ctl contract-check)";;
+    3) err unreachable 7 "cannot reach t3's WebSocket RPC at $BASE: $out (HTTP 426 = protocol mismatch after a T3_VERSION bump — run t3ctl contract-check)";;
     *) die "$method failed: $(head -c 600 <<<"$out")";;
   esac
 }
@@ -184,7 +184,7 @@ cmd_approve() {
     die "invalid decision '$decision'";; esac
   resolve_thread "$thread"
   dispatch "$(jq -cn --arg tid "$TID" --arg rid "$rid" --arg d "$decision" --arg cid "$(uuid)" '
-    {type:"runtime-request.respond", commandId:$cid, threadId:$tid, requestId:$rid, decision:$d}')" >/dev/null || exit 1
+    {type:"runtime-request.respond", commandId:$cid, threadId:$tid, requestId:$rid, decision:$d}')" >/dev/null || exit $?
   jq -cn --arg id "$TID" --arg rid "$rid" --arg d "$decision" \
     '{threadId:$id, requestId:$rid, decision:$d, responded:true}'
 }
@@ -287,12 +287,12 @@ cmd_project() {
       [ -d "$path" ] || die "no such directory: $path"
       [ -n "$title" ] || title=$(basename "$path")
       local snap existing
-      snap=$(shell_snap) || exit 1
+      snap=$(shell_snap) || exit $?
       existing=$(jq -c --arg r "$path" '.projects[] | select(.workspaceRoot == $r) | {id, title, workspaceRoot}' <<<"$snap")
       if [ -n "$existing" ]; then jq -c '. + {created:false}' <<<"$existing"; return; fi
       local pid; pid=$(uuid)
       rpc projects.mutate "$(jq -cn --arg pid "$pid" --arg title "$title" --arg root "$path" --arg cid "$(uuid)" '
-        {type:"project.create", commandId:$cid, projectId:$pid, title:$title, workspaceRoot:$root}')" >/dev/null || exit 1
+        {type:"project.create", commandId:$cid, projectId:$pid, title:$title, workspaceRoot:$root}')" >/dev/null || exit $?
       jq -cn --arg pid "$pid" --arg title "$title" --arg root "$path" '{id:$pid, title:$title, workspaceRoot:$root, created:true}';;
     set-model)
       local project=${2:-} sel=${3:-}
@@ -301,7 +301,7 @@ cmd_project() {
       resolve_project "$project"
       rpc projects.mutate "$(jq -cn --arg pid "$PID" --arg i "${sel%%:*}" --arg mo "${sel#*:}" --arg cid "$(uuid)" '
         {type:"project.update", commandId:$cid, projectId:$pid,
-         defaultModelSelection:{instanceId:$i, model:$mo}}')" >/dev/null || exit 1
+         defaultModelSelection:{instanceId:$i, model:$mo}}')" >/dev/null || exit $?
       jq -cn --arg pid "$PID" --arg i "${sel%%:*}" --arg mo "${sel#*:}" \
         '{projectId:$pid, defaultModelSelection:{instanceId:$i, model:$mo}}';;
     *) die "usage: t3ctl project add <path> [--title T] | set-model <project> <instanceId>:<model>";;
@@ -310,7 +310,7 @@ cmd_project() {
 
 legacy_contract_check() { # → JSON fragment for contract-check; dies on a broken contract
   local raw n tid db_checked=false
-  raw=$(api GET /api/orchestration/shell) || exit 1
+  raw=$(api GET /api/orchestration/shell) || exit $?
   jq -e '(.projects | type == "array") and (.threads | type == "array") and (.archivedThreads | type == "array")' >/dev/null <<<"$raw" \
     || die "V2 shell snapshot shape changed (projects/threads/archivedThreads)"
   n=$(jq -r '.projects | length' <<<"$raw")
@@ -335,6 +335,9 @@ legacy_contract_check() { # → JSON fragment for contract-check; dies on a brok
     # … and, while it follows a thread, who started each later run (the run's user message)
     sqlite3 -readonly "$DB" "SELECT message_id, json_extract(payload_json, '\$.createdBy'), json_extract(payload_json, '\$.creationSource'), json_extract(payload_json, '\$.notification') FROM orchestration_v2_projection_messages LIMIT 0;" >/dev/null 2>&1 \
       || die "run-origin SQL schema changed (orchestration_v2_projection_messages) — see docs/COMPAT.md"
+    # … and thread id prefixes (t3-mcp resolve), through the primary key
+    sqlite3 -readonly "$DB" "SELECT thread_id, title, archived_at, deleted_at FROM orchestration_v2_projection_threads LIMIT 0;" >/dev/null 2>&1 \
+      || die "thread-prefix SQL schema changed (orchestration_v2_projection_threads) — see docs/COMPAT.md"
     db_checked=true
   fi
   jq -cn --argjson projects "$n" --argjson threads "$(jq '(.threads|length) + (.archivedThreads|length)' <<<"$raw")" \

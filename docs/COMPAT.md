@@ -29,6 +29,16 @@ for re-extracting the internal contracts after a break is
 
 Behaviour changes callers may notice (not t3-version related):
 
+- v0.8.0 (from a month of agent usage): new `status`, `set-model`, `list
+  --tag/--project/--since/--stale`, `--version`, `<command> --help`. Thread
+  prefixes match `mcp:launch:` ids without that part, through T3's SQLite when
+  `T3CTL_DB` is readable. Errors keep their text but now exit with distinct
+  codes (3 not found, 4 ambiguous, 5 cap full, 6 moved past turn, 7
+  unreachable, 8 auth, 9 busy; 1 otherwise, as before for everything);
+  `--json-errors` adds a JSON line on stderr. `list` rows gain
+  `backgroundTasks` and `watchingPullRequest`. `last` on a running turn with no
+  reply says so (still exit 1). `new`'s running cap skips a turn waiting only
+  on a PR watch, and `slots` prints the count (PR #10, merged here).
 - v0.7.0 (events follow mode): after a dispatched turn ends,
   `t3-events` keeps following the thread and sends one event per turn the
   thread starts by itself (`"origin": "self"`, `startKind`, `startMessageId`,
@@ -146,6 +156,8 @@ MCP cannot do it:
 | RPC `orchestration.searchThreads` | `contract-check` only | probes the `/ws` leg and auth |
 | SQLite `orchestration_v2_projection_runs` | `t3-events managed`/`turn` | runs inside the coding session (t3-notify, as the t3 user), which holds no t3ctl credential |
 | SQLite `orchestration_v2_projection_messages` (`createdBy`, `creationSource`, `notification`) | `t3-events managed` during a follow | same; who started each run after the dispatched one |
+| SQLite `orchestration_v2_projection_threads` (`thread_id`, `title`, `archived_at`, `deleted_at`) | thread id prefixes (`t3-mcp resolve`), optional | MCP has no id-prefix lookup; without the DB t3ctl lists every thread instead |
+| MCP `pendingBackgroundTasks`, `blockedOnThreadWait` on `t3_thread_read`/`t3_thread_list` (T3 ≥ 0.1.11) | `status`, `slots`, `new`'s cap | absent on older T3: no background work is reported |
 
 Fields derived rather than read: `lastError` is the latest run's `error`
 item; pending approvals vs questions are `pendingRequestCount` minus
