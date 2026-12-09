@@ -175,7 +175,7 @@ def call(state, name, args, access, namespace):
     if name in WRITES and access == "read-only":
         raise Fail("capability_denied", "This credential can only read.")
     with state.lock:
-        state.__dict__.setdefault("calls", []).append(name)   # tool names, in order (tests count listings)
+        state.__dict__.setdefault("calls", []).append((name, dict(args)))   # in order: tests check what was listed
         return _call(state, name, args, access, namespace)
 
 
@@ -231,7 +231,7 @@ def _call(state, name, args, access, namespace):
                 i["text"], i["textTruncated"], i["nextTextOffset"] = text[:cap], True, base + cap
         runs = [{"runId": r["id"], "ordinal": n + 1, "status": r["status"],
                  "startedAt": None if r.get("neverStarted") else r.get("startedAt", "2026-09-08T10:00:00.000Z"),
-                 "completedAt": r.get("completedAt")} for n, r in enumerate(t["runs"])]
+                 "requestedAt": r.get("requestedAt"), "completedAt": r.get("completedAt")} for n, r in enumerate(t["runs"])]
         runs = runs[-args.get("runLimit", 5):]
         more = not args.get("itemId") and len(items) > len(pages)
         return {"thread": detail(t), "recentRuns": runs,

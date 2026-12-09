@@ -76,7 +76,9 @@ rpc() { # rpc METHOD JSON_PAYLOAD → success value; one call over /ws (bin/t3-r
   case $rc in
     0) printf '%s' "$out";;
     2) die "$method was rejected: $(head -c 600 <<<"$out")";;
-    3) err unreachable 7 "cannot reach t3's WebSocket RPC at $BASE: $out (HTTP 426 = protocol mismatch after a T3_VERSION bump — run t3ctl contract-check)";;
+    3) case $out in *"HTTP 401"*|*"HTTP 403"*)
+         err auth 8 "t3 refused the legacy credential on the WebSocket RPC ($out) — rotate it ($( [ "$TOKEN_MODE" = self ] && echo 't3ctl token renew' || echo 'systemctl start t3-token-renew'))";; esac
+       err unreachable 7 "cannot reach t3's WebSocket RPC at $BASE: $out (HTTP 426 = protocol mismatch after a T3_VERSION bump — run t3ctl contract-check)";;
     *) die "$method failed: $(head -c 600 <<<"$out")";;
   esac
 }

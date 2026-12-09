@@ -636,8 +636,8 @@ cmd_list() {
     # Stuck sessions: the active threads with no activity for that long, as status lines.
     case $filter in active|unsettled) ;; *) die "--stale lists active threads; combine it with --active (or nothing)";; esac
     [ -z "$since" ] || die "--stale and --since do not combine"
-    mcp stale --stale "$stale" "${narrow[@]}" ${project:+--project "$PID"} || exit $?
-    echo; return
+    status_lines "$(mcp stale --stale "$stale" ${narrow[@]+"${narrow[@]}"} ${project:+--project "$PID"})" || exit $?
+    return
   fi
   [ -z "$since" ] || narrow+=(--since "$since")
   # "settled" is server-authoritative: T3 resets it on any real activity, so
@@ -645,13 +645,14 @@ cmd_list() {
   case $filter in
     all) rows=$(legacy_list_all) || exit $?   # MCP's t3_thread_list has no archived threads
          local cut=""; [ -z "$since" ] || cut=$("$T3MCP" since "$since" | jq -r .since) || die "--since takes a duration (30m, 2d) or an ISO date/time"
-         jq -c --arg tag "$( [ "$tag" = true ] && printf '%s' "$TAG")" --arg pid "${PID:-}" --arg cut "$cut" '
+         jq -c --arg tag "$( [ "$tag" = true ] && printf '%s' "$TAG")" --arg cut "$cut" \
+               --arg ptitle "$( [ -n "$project" ] && jq -r .title <<<"$PROJECT")" '
            select(($tag == "" or (.title | startswith($tag))) and ($cut == "" or (.updatedAt // "") >= $cut)
-                  and ($pid == "" or .projectId == null or .projectId == $pid))' <<<"$rows"
+                  and ($ptitle == "" or .project == $ptitle))' <<<"$rows"
          return;;
-    unsettled) rows=$(mcp threads "${scope[@]}" --settled false --enrich "${narrow[@]}") || exit $?;;
-    unarchived) rows=$(mcp threads "${scope[@]}" --enrich "${narrow[@]}") || exit $?;;
-    active) rows=$(mcp threads "${scope[@]}" --attention "${narrow[@]}") || exit $?;;
+    unsettled) rows=$(mcp threads "${scope[@]}" --settled false --enrich ${narrow[@]+"${narrow[@]}"}) || exit $?;;
+    unarchived) rows=$(mcp threads "${scope[@]}" --enrich ${narrow[@]+"${narrow[@]}"}) || exit $?;;
+    active) rows=$(mcp threads "${scope[@]}" --attention ${narrow[@]+"${narrow[@]}"}) || exit $?;;
   esac
   load_projects
   jq -c --arg f "$filter" --argjson ps "$PROJECTS" '
@@ -748,7 +749,7 @@ send_message() { # $1 thread id, $2 text, $3 dispatch id → MCP send receipt
 # counting it let one PR watch hold a coding slot for days. It counts again once it runs.
 slot_counts() {
   local rows
-  rows=$(mcp threads --all-projects --statuses "$ACTIVE_STATUSES" --title-contains "$TAG") || return 1
+  rows=$(mcp threads --all-projects --statuses "$ACTIVE_STATUSES" --title-contains "$TAG") || return $?
   jq -c --arg tag "$TAG" --argjson limit "$MAX_RUNNING" '
     [.[] | select(.title | startswith($tag))] as $ours
     | ($ours | map(select(.session.status == "waiting" and (.watchingPullRequest == true)
@@ -766,16 +767,19 @@ cmd_status() {
     *) qs+=("$1"); shift;;
   esac; done
   [ ${#qs[@]} -gt 0 ] || die "usage: t3ctl status <thread>... [--stale 30m]"
-  out=$(mcp status ${stale:+--stale "$stale"} "${qs[@]}") || exit $?
-  # Each thread's line, error lines included, always reaches stdout; the exit code is
-  # the first failed thread's (3 not found, 4 ambiguous, 7 unreachable, 8 auth), else 0.
-  out=$(jq -c '(.error // empty) |= (. + {exit: ({not_found:3, ambiguous:4, unreachable:7, auth:8}[.code] // 1)})' <<<"$out")
-  printf '%s\n' "$out"
-  rc=$(jq -s '[.[] | .error.exit // empty] | first // 0' <<<"$out")
-  if [ "$rc" != 0 ] && [ "$JSON_ERRORS" != 1 ]; then
-    jq -r 'select(.error) | "t3ctl: \(.query): \(.error.message)"' <<<"$out" >&2
+  # Every thread gets a line on stdout, even when nothing could be read at all.
+  if ! ( mcp_token >/dev/null 2>&1 ); then
+    out=$(printf '%s\n' "${qs[@]}" | jq -Rc --arg f "$MCP_TOKEN_FILE" \
+      '{query: ., threadId: null, error: {code: "auth", exit: 8, message: ("cannot read the MCP credential " + $f)}}')
+    status_lines "$out"
   fi
-  exit "$rc"
+  out=$(mcp status ${stale:+--stale "$stale"} "${qs[@]}") || exit $?
+  # A revoked credential reads as an auth error on every line (t3-mcp keeps going per
+  # thread); in self mode rotate it once and read again, as every other command does.
+  if [ "$TOKEN_MODE" = self ] && jq -se 'length > 0 and all(.error.code == "auth")' >/dev/null <<<"$out"; then
+    mint_token mcp "$(mcp_token)" && out=$(mcp status ${stale:+--stale "$stale"} "${qs[@]}") || exit $?
+  fi
+  status_lines "$out"
 }
 
 cmd_set_model() {
@@ -800,6 +804,24 @@ cmd_set_model() {
 cmd_slots() {
   [ $# -eq 0 ] || die "slots takes no arguments"
   slot_counts || exit $?
+}
+
+# status_lines OUTPUT — print status/stale lines; exit with the first failed line's code
+# (3 not found, 4 ambiguous, 7 unreachable, 8 auth), naming each failure on stderr
+# (as one JSON error line with --json-errors). An empty output prints nothing.
+status_lines() {
+  local out=$1 rc first
+  [ -n "$out" ] || return 0
+  printf '%s\n' "$out"
+  rc=$(jq -s '[.[] | .error.exit // empty] | first // 0' <<<"$out")
+  [ "$rc" = 0 ] && return 0
+  if [ "$JSON_ERRORS" = 1 ]; then
+    first=$(jq -c -s '[.[] | select(.error)][0] | {error: (.error + {query})}' <<<"$out")
+    printf '%s\n' "$first" >&2
+  else
+    jq -r 'select(.error) | "t3ctl: \(.query): \(.error.message)"' <<<"$out" >&2
+  fi
+  exit "$rc"
 }
 
 cmd_new() {
@@ -1066,9 +1088,14 @@ cmd_last() {
   [ -n "$thread" ] || die "usage: t3ctl last <thread> [--json]"
   resolve_thread "$thread"
   local out; out=$(mcp messages "$TID" --runs 4) || exit $?
-  out=$(jq -c '{threadId: .thread.id, turnId: (.thread.latestTurn.turnId // null), turn: (.thread.latestTurn.state // "none"),
-       text: ([.messages[] | select(.role == "assistant")] | last | .text // null)}' <<<"$out")
+  out=$(jq -c '([.messages[] | select(.role == "assistant")] | last) as $a
+    | {threadId: .thread.id, turnId: (.thread.latestTurn.turnId // null), turn: (.thread.latestTurn.state // "none"),
+       text: ($a.text // null), textTurnId: ($a.runId // null)}' <<<"$out")
   if [ "$json" = true ]; then printf '%s\n' "$out"; return; fi
+  # The latest turn is still running and has not replied: the text is an earlier turn's. Say so (stderr).
+  if jq -e '.turn == "running" and .text != null and .textTurnId != null and .textTurnId != .turnId' >/dev/null <<<"$out"; then
+    echo "t3ctl: note: turn $(jq -r .turnId <<<"$out") is still running with no reply yet; this is the previous turn's reply" >&2
+  fi
   if ! jq -e '.text != null' >/dev/null <<<"$out"; then
     # A turn that is still running has no reply yet: say so (and its state), it is not "no reply".
     [ "$(jq -r .turn <<<"$out")" = running ] && \
@@ -1356,9 +1383,15 @@ cmd_selftest() {
 }
 
 case ${1:-} in --version|version) echo "t3ctl $T3CTL_VERSION"; exit 0;; esac
-# `t3ctl <command> --help` prints that command's usage, whatever else is on the line.
+# `t3ctl <command> --help` prints that command's usage: as the first argument after the
+# command, or the last one unless it is a flag's value (`new P x --title --help` keeps its title).
 if [ $# -ge 2 ]; then
-  for a in "${@:2}"; do case $a in -h|--help) command_help "$1";; esac; done
+  case ${2} in -h|--help) command_help "$1";; esac
+  if [ $# -ge 3 ]; then
+    case ${!#} in -h|--help)
+      prev=${*: -2:1}; case $prev in -*) ;; *) command_help "$1";; esac;;
+    esac
+  fi
 fi
 
 case ${1:---help} in

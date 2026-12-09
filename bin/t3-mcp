@@ -750,6 +750,24 @@ def db_candidates(q):
         return None
 
 
+def db_is_this_servers(mcp):
+    """T3CTL_DB could be another T3's database (a stale path, a copy). Trust it only when it
+    holds the thread this server most recently updated: one list call, not a listing."""
+    path = os.environ.get("T3CTL_DB")
+    try:
+        newest = mcp.call("t3_thread_list", {"allProjects": True, "limit": 1}).get("threads") or []
+        if not newest:
+            return False
+        db = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+        try:
+            return db.execute("SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id = ?",
+                              (newest[0]["threadId"],)).fetchone() is not None
+        finally:
+            db.close()
+    except (sqlite3.Error, ToolFailure, KeyError, TypeError):
+        return False
+
+
 def list_candidates(mcp, q):
     forms = prefixes(q)
     return sorted({(t["id"], t["title"]) for t in threads(mcp, {"all": True})
@@ -768,9 +786,18 @@ def resolve(mcp, q):
         if e.code != "thread_not_found":
             raise
     found = db_candidates(q)
+    if found and not db_is_this_servers(mcp):
+        found = None
+    if found and len(found) == 1:
+        try:   # the one match must exist on this server; else what the server lists decides
+            detail(mcp, found[0][0])
+        except ToolFailure as e:
+            if e.code != "thread_not_found":
+                raise
+            found = None
     if not found:
-        # No DB here, or no match in it: list. A miss is rare (a typo) and the DB
-        # could be another T3's; the listing is what this server itself says.
+        # No usable DB, or no match in it: list. A miss is rare (a typo), and the
+        # listing is what this server itself says.
         found = list_candidates(mcp, q)
     if not found:
         raise ToolFailure("not_found", f"no thread matches '{q}'")
@@ -792,10 +819,18 @@ def task_kind(task):
     return {"command": "background-command", "monitor": "monitor"}.get(kind, kind or "background-task")
 
 
-def mentions(item, task_id):
-    """The timeline item that started a background task names its id: `… in
-    background with ID: <id>` (a command) or `{"taskId":"<id>",…}` (a monitor)."""
-    return item.get("type") in ("command_execution", "dynamic_tool", "tool_call", "mcp_tool_call") and task_id in (item.get("text") or "")
+def launches(item, task_id):
+    """Whether this timeline item is the one that started a background task: a
+    command's output `… in background with ID: <id>` / `… to the background (ID:
+    <id>)`, or a monitor's `{"taskId":"<id>",…}`. Later mentions (a status
+    check, a message) do not count, so the start time is the launch's."""
+    text = item.get("text") or ""
+    if item.get("type") == "command_execution":
+        return f"background with ID: {task_id}." in text or f"background with ID: {task_id}\n" in text \
+            or text.endswith(f"background with ID: {task_id}") or f"background (ID: {task_id})" in text
+    if item.get("type") == "dynamic_tool":
+        return text.lstrip().startswith('{"taskId":"%s"' % task_id)
+    return False
 
 
 def ago(since, now):
@@ -828,8 +863,9 @@ def thread_status(mcp, q, stale=STALE_DEFAULT, now=None, resolved=False):
     raw = d["thread"]
     thread = add_pending(mcp, thread_from_detail(raw))
     runs = sorted(d.get("recentRuns") or [], key=lambda r: r.get("ordinal", 0))
-    run = runs[-1] if runs else None
     turn = thread["latestTurn"] or {}
+    # the run the thread reports as latest; a newer held (queued) run is not this turn
+    run = next((r for r in runs if r.get("runId") == turn.get("turnId")), runs[-1] if runs else None)
     if turn.get("state") in ("error", "interrupted"):
         add_last_error(mcp, thread)
     tasks = [t for t in raw.get("pendingBackgroundTasks") or [] if isinstance(t, dict)]
@@ -839,7 +875,7 @@ def thread_status(mcp, q, stale=STALE_DEFAULT, now=None, resolved=False):
     def enough(items):
         for i in items:
             for task_id in wanted:
-                if task_id not in starts and mentions(i, task_id):
+                if task_id not in starts and launches(i, task_id):
                     starts[task_id] = parse_ts(i.get("updatedAt"))
         return wanted <= starts.keys() or len(items) >= START_SCAN
 
@@ -855,9 +891,13 @@ def thread_status(mcp, q, stale=STALE_DEFAULT, now=None, resolved=False):
         i, since = live[-1], parse_ts(live[-1].get("updatedAt"))
         current = {"type": i.get("type"), "text": (i.get("text") or "")[:300] or None,
                    "since": iso(since), "seconds": ago(since, now)}
+    watch_started = [parse_ts(pr.get("watchStartedAt")) for pr in raw.get("pullRequests") or []
+                     if isinstance(pr, dict) and pr.get("watching") and pr.get("watchStartedAt")]
     background = []
     for t in tasks:
         since = starts.get(t.get("taskId"))
+        if since is None and is_pr_watch(t) and len(watch_started) == 1:
+            since = watch_started[0]   # T3 lists the watch's start on the thread (when it does)
         background.append({"taskId": t.get("taskId"), "kind": task_kind(t), "awaited": bool(t.get("awaited")),
                            "description": (t.get("description") or "")[:300] or None,
                            "startedAt": iso(since), "runningSeconds": ago(since, now)})
@@ -877,7 +917,8 @@ def thread_status(mcp, q, stale=STALE_DEFAULT, now=None, resolved=False):
                               "since": current["since"], "seconds": current["seconds"], "foreground": True})
     active = raw.get("status") in ACTIVE or bool(raw.get("activeRunId")) or raw.get("pendingRequestCount", 0) > 0
     idle = ago(last_activity, now)
-    started = parse_ts((run or {}).get("startedAt") or (run or {}).get("requestedAt"))
+    started = parse_ts((run or {}).get("startedAt"))          # null for a run still queued
+    requested = parse_ts((run or {}).get("requestedAt"))
     first = waiting_on[0] if waiting_on else None
     summary = None
     if first and active:
@@ -887,7 +928,7 @@ def thread_status(mcp, q, stale=STALE_DEFAULT, now=None, resolved=False):
             "status": raw.get("status"), "session": thread["session"]["status"],
             "turn": turn.get("state") or "none", "turnId": turn.get("turnId"),
             "runStatus": (run or {}).get("status"),
-            "turnStartedAt": iso(started), "turnAgeSeconds": ago(started, now),
+            "turnRequestedAt": iso(requested), "turnStartedAt": iso(started), "turnAgeSeconds": ago(started, now),
             "turnCompletedAt": (run or {}).get("completedAt"),
             "lastActivityAt": iso(last_activity), "idleSeconds": idle,
             "current": current, "waitingOn": waiting_on, "waiting": summary, "background": background,
@@ -898,14 +939,19 @@ def thread_status(mcp, q, stale=STALE_DEFAULT, now=None, resolved=False):
             "staleAfterSeconds": round(stale)}
 
 
+EXIT_CODES = {"not_found": 3, "ambiguous": 4, "unreachable": 7, "auth": 8}   # t3ctl's, documented there
+
+
 def failure_of(exc):
     if isinstance(exc, ToolFailure):
         code = {"thread_not_found": "not_found"}.get(exc.code, exc.code)
-        return {"code": code, "message": exc.message, **exc.extra}
-    if isinstance(exc, Transport):
+        out = {"code": code, "message": exc.message, **exc.extra}
+    elif isinstance(exc, Transport):
         text = str(exc)
-        return {"code": "auth" if text.startswith(("HTTP 401", "HTTP 403")) else "unreachable", "message": text}
-    return {"code": "protocol", "message": str(exc)}
+        out = {"code": "auth" if text.startswith(("HTTP 401", "HTTP 403")) else "unreachable", "message": text}
+    else:
+        out = {"code": "protocol", "message": str(exc)}
+    return {**out, "exit": EXIT_CODES.get(out["code"], 1)}
 
 
 def statuses(mcp, queries, stale=STALE_DEFAULT, resolved=False):
@@ -1099,7 +1145,7 @@ def main(argv):
             else:
                 lines = stale_threads(mcp, f, stale)
             for line in lines:
-                print(json.dumps(line, ensure_ascii=False))
+                print(json.dumps(line, ensure_ascii=False, separators=(",", ":")))
             return 0
         elif cmd == "run-origins":
             f, rest = _flags(argv, {"--after": ("after", True), "--after-message": ("message", True),

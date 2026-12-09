@@ -26,7 +26,9 @@ def stamp(minutes_ago):
     return (datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
 
 
-class UsageTest(TransportCase):
+class UsageCase(TransportCase):
+    """The fake T3 plus a [test] thread whose turn ended but still awaits a background command."""
+
     def setUp(self):
         super().setUp()
         self.env['T3CTL_TAG'] = '[test]'
@@ -57,6 +59,11 @@ class UsageTest(TransportCase):
     def lines(self, out):
         return [json.loads(line) for line in out.splitlines() if line.strip()]
 
+    def mcp_calls(self):
+        return list(getattr(self.server.state, 'calls', []))
+
+
+class UsageTest(UsageCase):
     # ---- 1. short ids ---------------------------------------------------------------
     def test_short_id_finds_an_mcp_launch_thread(self):
         out = self.run_cli('last', 'b6a84073', '--json')
@@ -84,18 +91,16 @@ class UsageTest(TransportCase):
             c.execute('CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, title TEXT, '
                       'archived_at TEXT, deleted_at TEXT)')
             c.executemany('INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?)',
-                          [(DEEP, '[test] deep-mosasaur', None, None),
+                          [(DEEP, '[test] deep-mosasaur', None, None), ('test-thread', '[test] task', None, None),
                            (TWIN, 'deleted twin', None, '2026-12-01'), (LAUNCH + 'b6a8eeee', 'archived', '2026-12-01', None)])
         before = len(self.server.state.dispatched)
         calls = self.mcp_calls()
         out = self.run_cli('last', 'b6a8', '--json', env={'T3CTL_DB': str(db)})
         self.assertEqual(out.returncode, 0, out.stderr)   # deleted and archived rows are not candidates
         self.assertEqual(json.loads(out.stdout)['threadId'], DEEP)
-        self.assertNotIn('t3_thread_list', self.mcp_calls()[len(calls):], 'resolved without listing every thread')
+        listed = [args for name, args in self.mcp_calls()[len(calls):] if name == 't3_thread_list']
+        self.assertEqual(listed, [{'allProjects': True, 'limit': 1}], 'only the DB-identity probe, no listing')
         self.assertEqual(len(self.server.state.dispatched), before)
-
-    def mcp_calls(self):
-        return list(getattr(self.server.state, 'calls', []))
 
     # ---- 2. status ------------------------------------------------------------------
     def test_status_is_one_line_per_thread_with_what_it_waits_on(self):
@@ -241,6 +246,94 @@ class UsageTest(TransportCase):
                          'runs': [{'id': 'r-q', 'status': 'completed', 'userMessageId': 'mq'}],
                          'messages': [{'id': 'mq', 'role': 'user', 'text': 'start', 'runId': 'r-q'}]})
         self.assertIn('has no assistant reply in its recent turns', self.run_cli('last', 'quiet').stderr)
+
+
+class ReviewFindingsTest(UsageCase):
+    """Regressions for the cross-family review of PR #11 (gpt-6.2-sol)."""
+
+    def thread_db(self, rows):
+        db = self.path / 'other.sqlite'
+        with sqlite3.connect(db) as c:
+            c.execute('CREATE TABLE IF NOT EXISTS orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, title TEXT, '
+                      'archived_at TEXT, deleted_at TEXT)')
+            c.executemany('INSERT OR REPLACE INTO orchestration_v2_projection_threads VALUES (?,?,NULL,NULL)', rows)
+        return str(db)
+
+    def test_another_servers_db_cannot_pick_a_thread(self):
+        # The DB knows one b6a8 thread, this server has two: the DB is not this server's
+        # (it lacks the server's newest thread), so the listing decides → ambiguous.
+        self.add_thread({'id': TWIN, 'title': '[test] twin', 'runs': [], 'updatedAt': stamp(0)})
+        db = self.thread_db([(DEEP, 'deep')])
+        out = self.run_cli('say', 'b6a8', 'go', env={'T3CTL_DB': db})
+        self.assertEqual(out.returncode, 4, out.stderr)
+        self.assertEqual([c for c in self.server.state.dispatched if c['type'] == 'mcp.t3_thread_send'], [])
+
+    def test_a_db_match_gone_from_the_server_falls_back_to_the_listing(self):
+        newest = max(self.server.state.threads.values(), key=lambda t: t['updatedAt'])['id']
+        db = self.thread_db([(newest, 'newest'), (LAUNCH + 'b6a80000', 'deleted on the server since')])
+        out = self.run_cli('last', 'b6a8', '--json', env={'T3CTL_DB': db})
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(json.loads(out.stdout)['threadId'], DEEP)
+
+    def test_help_as_a_flag_value_is_kept(self):
+        self.server.state.projects = [{'id': 'project', 'title': 'repo', 'workspaceRoot': '/r',
+                                       'defaultModelSelection': {'instanceId': 'codex', 'model': 'test'}}]
+        out = self.run_cli('new', 'project', 'do it', '--title', '--help')
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(json.loads(out.stdout)['title'], '[test] --help')
+        self.assertIn('t3ctl show <thread>', self.run_cli('show', 'test-thread', '--help').stdout)
+
+    def test_list_all_project_keeps_to_that_project(self):
+        self.server.state.projects = [{'id': 'project', 'title': 'repo', 'workspaceRoot': '/r', 'defaultModelSelection': None},
+                                      {'id': 'p2', 'title': 'other', 'workspaceRoot': '/o', 'defaultModelSelection': None}]
+        self.add_thread({'id': 'elsewhere', 'title': '[test] elsewhere', 'projectId': 'p2', 'archivedAt': stamp(1),
+                         'runs': []})
+        ids = {r['id'] for r in self.lines(self.run_cli('list', '--all', '--project', 'repo').stdout)}
+        self.assertNotIn('elsewhere', ids)
+        self.assertIn(DEEP, ids)
+        self.assertIn('elsewhere', {r['id'] for r in self.lines(self.run_cli('list', '--all', '--project', 'other').stdout)})
+
+    def test_slots_and_new_keep_unreachable_exit_7(self):
+        self.assertEqual(self.run_cli('slots', env={'T3CTL_URL': 'http://127.0.0.1:9'}).returncode, 7)
+
+    def test_status_without_a_credential_still_prints_a_line_per_thread(self):
+        out = self.run_cli('status', 'a1', 'b2', env={'T3CTL_TOKEN_MODE': 'file', 'T3CTL_MCP_TOKEN_FILE': str(self.path / 'nope')})
+        self.assertEqual(out.returncode, 8)
+        self.assertEqual([(l['query'], l['error']['code']) for l in self.lines(out.stdout)], [('a1', 'auth'), ('b2', 'auth')])
+        js = self.run_cli('--json-errors', 'status', 'nope1234')
+        self.assertEqual(js.returncode, 3)
+        self.assertEqual(json.loads(js.stderr.strip().splitlines()[-1])['error']['code'], 'not_found')
+
+    def test_last_after_an_earlier_reply_marks_the_running_turn(self):
+        self.add_thread({'id': 'cont', 'title': '[test] cont',
+                         'runs': [{'id': 'r1', 'status': 'completed', 'userMessageId': 'm1'},
+                                  {'id': 'r2', 'status': 'running', 'userMessageId': 'm2'}],
+                         'messages': [{'id': 'm1', 'role': 'user', 'text': 'a', 'runId': 'r1'},
+                                      {'role': 'assistant', 'text': 'first reply', 'runId': 'r1'},
+                                      {'id': 'm2', 'role': 'user', 'text': 'b', 'runId': 'r2'}]})
+        js = json.loads(self.run_cli('last', 'cont', '--json').stdout)
+        self.assertEqual((js['turnId'], js['turn'], js['textTurnId'], js['text']), ('r2', 'running', 'r1', 'first reply'))
+        plain = self.run_cli('last', 'cont')
+        self.assertEqual((plain.returncode, plain.stdout), (0, 'first reply\n'))
+        self.assertIn("turn r2 is still running with no reply yet; this is the previous turn's reply", plain.stderr)
+
+    def test_background_start_is_the_launch_not_a_later_mention(self):
+        self.deep['activity'].append({'type': 'dynamic_tool', 'runId': 'run-deep', 'updatedAt': stamp(20),
+                                      'text': '{"task_id":"bg42x","block":false} → still running (output of bg42x so far)'})
+        [bg] = self.lines(self.run_cli('status', 'b6a84073').stdout)[0]['background']
+        self.assertAlmostEqual(bg['runningSeconds'], 45 * 60, delta=120)
+
+    def test_a_queued_turn_has_no_start_or_age(self):
+        self.add_thread({'id': 'queued', 'title': '[test] queued',
+                         'runs': [{'id': 'rq', 'status': 'queued', 'userMessageId': 'mq', 'neverStarted': True,
+                                   'requestedAt': stamp(2)}]})
+        line = self.lines(self.run_cli('status', 'queued').stdout)[0]
+        self.assertEqual((line['turnStartedAt'], line['turnAgeSeconds']), (None, None))
+        self.assertIsNotNone(line['turnRequestedAt'])
+
+    def test_list_stale_with_nothing_stale_prints_nothing(self):
+        out = self.run_cli('list', '--stale', '1d')
+        self.assertEqual((out.returncode, out.stdout), (0, ''))
 
 
 if __name__ == '__main__':
