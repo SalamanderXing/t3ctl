@@ -149,6 +149,7 @@ legacy_list_all() { # every thread incl. archived (MCP's t3_thread_list has acti
     | [.threads[]
        | {id, title,
           project: (.projectId as $p | ($ps[] | select(.id == $p) | .title)),
+          projectId,
           mode: .runtimeMode,
           session: (.session.status // "none"),
           turn: (.latestTurn.state // "none"),

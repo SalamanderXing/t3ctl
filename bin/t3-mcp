@@ -751,19 +751,24 @@ def db_candidates(q):
 
 
 def db_is_this_servers(mcp):
-    """T3CTL_DB could be another T3's database (a stale path, a copy). Trust it only when it
-    holds the thread this server most recently updated: one list call, not a listing."""
+    """T3CTL_DB could be another T3's database, or a copy. Trust it only when it is current:
+    it holds the thread this server most recently updated, at least as recently as the
+    server says (the DB is read after the server). A copy missing any live thread fails this:
+    that thread, or a later one, is newer than everything in the copy. One list call."""
     path = os.environ.get("T3CTL_DB")
     try:
-        newest = mcp.call("t3_thread_list", {"allProjects": True, "limit": 1}).get("threads") or []
-        if not newest:
+        newest = (mcp.call("t3_thread_list", {"allProjects": True, "limit": 1}).get("threads") or [None])[0]
+        server_at = parse_ts((newest or {}).get("updatedAt"))
+        if newest is None or server_at is None:
             return False
         db = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
         try:
-            return db.execute("SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id = ?",
-                              (newest[0]["threadId"],)).fetchone() is not None
+            row = db.execute("SELECT updated_at FROM orchestration_v2_projection_threads WHERE thread_id = ?",
+                             (newest["threadId"],)).fetchone()
         finally:
             db.close()
+        local_at = parse_ts(row[0]) if row else None
+        return local_at is not None and local_at >= server_at - 0.001
     except (sqlite3.Error, ToolFailure, KeyError, TypeError):
         return False
 
@@ -828,8 +833,13 @@ def launches(item, task_id):
     if item.get("type") == "command_execution":
         return f"background with ID: {task_id}." in text or f"background with ID: {task_id}\n" in text \
             or text.endswith(f"background with ID: {task_id}") or f"background (ID: {task_id})" in text
-    if item.get("type") == "dynamic_tool":
-        return text.lstrip().startswith('{"taskId":"%s"' % task_id)
+    if item.get("type") == "dynamic_tool":   # {"toolName": "Monitor", "input": {…}, "output": {"taskId": …}}
+        try:
+            body = json.loads(text)
+        except ValueError:
+            return False
+        out = body.get("output") if isinstance(body, dict) else None
+        return isinstance(out, dict) and out.get("taskId") == task_id
     return False
 
 
@@ -859,13 +869,13 @@ def thread_status(mcp, q, stale=STALE_DEFAULT, now=None, resolved=False):
     null when that item is more than START_SCAN items back)."""
     now = now or time.time()
     tid = q if resolved else resolve(mcp, q)
-    d = detail(mcp, tid)
+    d = detail(mcp, tid, runs=10)   # held (queued) runs can be newer than latestRunId
     raw = d["thread"]
     thread = add_pending(mcp, thread_from_detail(raw))
     runs = sorted(d.get("recentRuns") or [], key=lambda r: r.get("ordinal", 0))
     turn = thread["latestTurn"] or {}
     # the run the thread reports as latest; a newer held (queued) run is not this turn
-    run = next((r for r in runs if r.get("runId") == turn.get("turnId")), runs[-1] if runs else None)
+    run = next((r for r in runs if r.get("runId") == turn.get("turnId")), None)
     if turn.get("state") in ("error", "interrupted"):
         add_last_error(mcp, thread)
     tasks = [t for t in raw.get("pendingBackgroundTasks") or [] if isinstance(t, dict)]
@@ -891,7 +901,14 @@ def thread_status(mcp, q, stale=STALE_DEFAULT, now=None, resolved=False):
         i, since = live[-1], parse_ts(live[-1].get("updatedAt"))
         current = {"type": i.get("type"), "text": (i.get("text") or "")[:300] or None,
                    "since": iso(since), "seconds": ago(since, now)}
-    watch_started = [parse_ts(pr.get("watchStartedAt")) for pr in raw.get("pullRequests") or []
+    prs = raw.get("pullRequests")
+    if prs is None and any(is_pr_watch(t) for t in tasks):
+        try:   # a read without afterPosition carries the thread's pull requests (T3 0.1.16)
+            prs = mcp.call("t3_thread_read", {"threadId": tid, "limit": 1, "maxCharsPerItem": 1,
+                                              "runLimit": 1})["thread"].get("pullRequests")
+        except (ToolFailure, KeyError, TypeError):
+            prs = None
+    watch_started = [parse_ts(pr.get("watchStartedAt")) for pr in prs or []
                      if isinstance(pr, dict) and pr.get("watching") and pr.get("watchStartedAt")]
     background = []
     for t in tasks:

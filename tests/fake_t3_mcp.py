@@ -73,7 +73,8 @@ def mcp_tokens(server):
 # ---- views over State -------------------------------------------------------
 
 def _status(t):
-    last = t["runs"][-1] if t["runs"] else None
+    unheld = [r for r in t["runs"] if not r.get("held")]
+    last = unheld[-1] if unheld else (t["runs"][-1] if t["runs"] else None)
     active = next((r for r in reversed(t["runs"]) if r["status"] in ACTIVE), None)
     status = (active or last or {}).get("status", "idle")
     if active is None and any(task.get("awaited") for task in t.get("pendingBackgroundTasks") or []):
@@ -234,7 +235,10 @@ def _call(state, name, args, access, namespace):
                  "requestedAt": r.get("requestedAt"), "completedAt": r.get("completedAt")} for n, r in enumerate(t["runs"])]
         runs = runs[-args.get("runLimit", 5):]
         more = not args.get("itemId") and len(items) > len(pages)
-        return {"thread": detail(t), "recentRuns": runs,
+        thread = detail(t)
+        if "afterPosition" not in args and not args.get("itemId"):
+            thread["pullRequests"] = t.get("pullRequests", [])   # T3 0.1.16: only on a read without afterPosition
+        return {"thread": thread, "recentRuns": runs,
                 "items": pages, "nextPosition": pages[-1]["position"] if pages else None, "hasMore": more}
 
     if name == "t3_thread_search":

@@ -339,7 +339,9 @@ mcp_token() {
     [ "$TOKEN_MODE" = self ] || err auth 8 "cannot read $MCP_TOKEN_FILE (the MCP credential, root only; mint both with: systemctl start t3-token-renew)"
     mint_token mcp "" || die "could not mint the MCP credential"
   fi
-  tr -d ' \t\n' < "$MCP_TOKEN_FILE"
+  local tok; tok=$(tr -d ' \t\n' < "$MCP_TOKEN_FILE")
+  [ -n "$tok" ] || err auth 8 "$MCP_TOKEN_FILE holds no MCP credential (mint it: $( [ "$TOKEN_MODE" = self ] && echo 't3ctl token renew' || echo 'systemctl start t3-token-renew'))"
+  printf '%s' "$tok"
 }
 
 # shellcheck source=t3ctl-legacy.sh
@@ -636,7 +638,8 @@ cmd_list() {
     # Stuck sessions: the active threads with no activity for that long, as status lines.
     case $filter in active|unsettled) ;; *) die "--stale lists active threads; combine it with --active (or nothing)";; esac
     [ -z "$since" ] || die "--stale and --since do not combine"
-    status_lines "$(mcp stale --stale "$stale" ${narrow[@]+"${narrow[@]}"} ${project:+--project "$PID"})" || exit $?
+    rows=$(mcp stale --stale "$stale" ${narrow[@]+"${narrow[@]}"} ${project:+--project "$PID"}) || exit $?
+    status_lines "$rows"
     return
   fi
   [ -z "$since" ] || narrow+=(--since "$since")
@@ -645,10 +648,9 @@ cmd_list() {
   case $filter in
     all) rows=$(legacy_list_all) || exit $?   # MCP's t3_thread_list has no archived threads
          local cut=""; [ -z "$since" ] || cut=$("$T3MCP" since "$since" | jq -r .since) || die "--since takes a duration (30m, 2d) or an ISO date/time"
-         jq -c --arg tag "$( [ "$tag" = true ] && printf '%s' "$TAG")" --arg cut "$cut" \
-               --arg ptitle "$( [ -n "$project" ] && jq -r .title <<<"$PROJECT")" '
+         jq -c --arg tag "$( [ "$tag" = true ] && printf '%s' "$TAG")" --arg cut "$cut" --arg pid "${PID:-}" '
            select(($tag == "" or (.title | startswith($tag))) and ($cut == "" or (.updatedAt // "") >= $cut)
-                  and ($ptitle == "" or .project == $ptitle))' <<<"$rows"
+                  and ($pid == "" or .projectId == $pid))' <<<"$rows"
          return;;
     unsettled) rows=$(mcp threads "${scope[@]}" --settled false --enrich ${narrow[@]+"${narrow[@]}"}) || exit $?;;
     unarchived) rows=$(mcp threads "${scope[@]}" --enrich ${narrow[@]+"${narrow[@]}"}) || exit $?;;
@@ -777,7 +779,10 @@ cmd_status() {
   # A revoked credential reads as an auth error on every line (t3-mcp keeps going per
   # thread); in self mode rotate it once and read again, as every other command does.
   if [ "$TOKEN_MODE" = self ] && jq -se 'length > 0 and all(.error.code == "auth")' >/dev/null <<<"$out"; then
-    mint_token mcp "$(mcp_token)" && out=$(mcp status ${stale:+--stale "$stale"} "${qs[@]}") || exit $?
+    local again
+    if mint_token mcp "$(mcp_token)" 2>/dev/null && again=$(mcp status ${stale:+--stale "$stale"} "${qs[@]}"); then
+      out=$again
+    fi   # a failed re-mint keeps the auth rows: every thread still gets its line (exit 8)
   fi
   status_lines "$out"
 }
@@ -1093,7 +1098,7 @@ cmd_last() {
        text: ($a.text // null), textTurnId: ($a.runId // null)}' <<<"$out")
   if [ "$json" = true ]; then printf '%s\n' "$out"; return; fi
   # The latest turn is still running and has not replied: the text is an earlier turn's. Say so (stderr).
-  if jq -e '.turn == "running" and .text != null and .textTurnId != null and .textTurnId != .turnId' >/dev/null <<<"$out"; then
+  if jq -e '.turn == "running" and .text != null and .textTurnId != .turnId' >/dev/null <<<"$out"; then
     echo "t3ctl: note: turn $(jq -r .turnId <<<"$out") is still running with no reply yet; this is the previous turn's reply" >&2
   fi
   if ! jq -e '.text != null' >/dev/null <<<"$out"; then
@@ -1389,7 +1394,12 @@ if [ $# -ge 2 ]; then
   case ${2} in -h|--help) command_help "$1";; esac
   if [ $# -ge 3 ]; then
     case ${!#} in -h|--help)
-      prev=${*: -2:1}; case $prev in -*) ;; *) command_help "$1";; esac;;
+      # the flags whose next argument is a value (anything else is a switch)
+      case ${*: -2:1} in
+        --title|--prompt-file|--model|--mode|--dispatch-id|--expect-turn|--message-id|--after-turn|--timeout|\
+        --interval|--limit|--project|--since|--stale|--answers-file|-n|--loop) ;;
+        *) command_help "$1";;
+      esac;;
     esac
   fi
 fi

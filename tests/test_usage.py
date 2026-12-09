@@ -89,10 +89,12 @@ class UsageTest(UsageCase):
         db = self.path / 'state-threads.sqlite'
         with sqlite3.connect(db) as c:
             c.execute('CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, title TEXT, '
-                      'archived_at TEXT, deleted_at TEXT)')
-            c.executemany('INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?)',
-                          [(DEEP, '[test] deep-mosasaur', None, None), ('test-thread', '[test] task', None, None),
-                           (TWIN, 'deleted twin', None, '2026-12-01'), (LAUNCH + 'b6a8eeee', 'archived', '2026-12-01', None)])
+                      'archived_at TEXT, deleted_at TEXT, updated_at TEXT)')
+            now = self.thread['updatedAt']   # the server's newest thread, as current as the server says
+            c.executemany('INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?)',
+                          [(DEEP, '[test] deep-mosasaur', None, None, now), ('test-thread', '[test] task', None, None, now),
+                           (TWIN, 'deleted twin', None, '2026-12-01', now),
+                           (LAUNCH + 'b6a8eeee', 'archived', '2026-12-01', None, now)])
         before = len(self.server.state.dispatched)
         calls = self.mcp_calls()
         out = self.run_cli('last', 'b6a8', '--json', env={'T3CTL_DB': str(db)})
@@ -255,8 +257,9 @@ class ReviewFindingsTest(UsageCase):
         db = self.path / 'other.sqlite'
         with sqlite3.connect(db) as c:
             c.execute('CREATE TABLE IF NOT EXISTS orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, title TEXT, '
-                      'archived_at TEXT, deleted_at TEXT)')
-            c.executemany('INSERT OR REPLACE INTO orchestration_v2_projection_threads VALUES (?,?,NULL,NULL)', rows)
+                      'archived_at TEXT, deleted_at TEXT, updated_at TEXT)')
+            c.executemany('INSERT OR REPLACE INTO orchestration_v2_projection_threads VALUES (?,?,NULL,NULL,?)',
+                          [r if len(r) == 3 else (*r, self.thread['updatedAt']) for r in rows])
         return str(db)
 
     def test_another_servers_db_cannot_pick_a_thread(self):
@@ -334,6 +337,90 @@ class ReviewFindingsTest(UsageCase):
     def test_list_stale_with_nothing_stale_prints_nothing(self):
         out = self.run_cli('list', '--stale', '1d')
         self.assertEqual((out.returncode, out.stdout), (0, ''))
+
+
+class ReviewRound2Test(UsageCase):
+    """Regressions for review round 2 (gpt-6.2-sol)."""
+
+    def thread_db(self, rows):
+        db = self.path / 'copy.sqlite'
+        with sqlite3.connect(db) as c:
+            c.execute('CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, title TEXT, '
+                      'archived_at TEXT, deleted_at TEXT, updated_at TEXT)')
+            c.executemany('INSERT INTO orchestration_v2_projection_threads VALUES (?,?,NULL,NULL,?)', rows)
+        return str(db)
+
+    def test_a_stale_copy_with_the_newest_thread_cannot_pick_one_of_two(self):
+        # The copy predates the twin: it holds the newest thread, but as it was before.
+        self.add_thread({'id': TWIN, 'title': '[test] twin', 'runs': []})
+        newest = max(self.server.state.threads.values(), key=lambda t: t['updatedAt'])
+        db = self.thread_db([(newest['id'], 'newest', stamp(60)), (DEEP, 'deep', stamp(60))])
+        self.assertEqual(self.run_cli('say', 'b6a8', 'go', env={'T3CTL_DB': db}).returncode, 4)
+        self.assertEqual([c for c in self.server.state.dispatched if c['type'] == 'mcp.t3_thread_send'], [])
+
+    def test_list_stale_keeps_failure_exit_codes(self):
+        self.assertEqual(self.run_cli('list', '--stale', '30m', env={'T3CTL_URL': 'http://127.0.0.1:9'}).returncode, 7)
+        self.assertNotEqual(self.run_cli('list', '--stale', 'soon').returncode, 0)
+
+    def test_status_reports_the_latest_run_not_a_held_newer_one(self):
+        self.add_thread({'id': 'held', 'title': '[test] held',
+                         'runs': [{'id': 'r1', 'status': 'completed', 'userMessageId': 'm1', 'startedAt': stamp(10)},
+                                  {'id': 'r2', 'status': 'queued', 'userMessageId': 'm2', 'held': True, 'neverStarted': True}]})
+        line = self.lines(self.run_cli('status', 'held').stdout)[0]
+        self.assertEqual((line['turnId'], line['runStatus']), ('r1', 'completed'))
+        self.assertAlmostEqual(line['turnAgeSeconds'], 600, delta=120)
+
+    def test_pr_watch_age_comes_from_watch_started_at(self):
+        self.add_thread({'id': 'prw', 'title': '[test] parked', 'runs': [{'id': 'rp', 'status': 'completed', 'userMessageId': 'mp'}],
+                         'pullRequests': [{'number': 7, 'state': 'open', 'watching': True, 'watchStartedAt': stamp(30)}],
+                         'pendingBackgroundTasks': [{'taskId': 'pull-request-watch:github.com/o/r#7', 'kind': 'monitor',
+                                                     'awaited': True, 'description': 'Watching pull request #7'}]})
+        [bg] = self.lines(self.run_cli('status', 'prw').stdout)[0]['background']
+        self.assertEqual(bg['kind'], 'pull-request-watch')
+        self.assertAlmostEqual(bg['runningSeconds'], 1800, delta=120)
+
+    def test_monitor_launch_in_t3s_tool_json(self):
+        self.deep['pendingBackgroundTasks'].append({'taskId': 'mon7', 'kind': 'monitor', 'awaited': True, 'description': 'tail logs'})
+        self.deep['activity'].append({'type': 'dynamic_tool', 'runId': 'run-deep', 'updatedAt': stamp(25), 'text': json.dumps(
+            {'toolName': 'Monitor', 'input': {'command': 'tail -F x', 'description': 'tail logs'},
+             'output': {'taskId': 'mon7', 'timeoutMs': 1800000, 'persistent': False}}, indent=2)})
+        self.deep['activity'].append({'type': 'dynamic_tool', 'runId': 'run-deep', 'updatedAt': stamp(5),
+                                      'text': json.dumps({'toolName': 'TaskOutput', 'input': {'task_id': 'mon7'}}, indent=2)})
+        bg = {b['taskId']: b for b in self.lines(self.run_cli('status', 'b6a84073').stdout)[0]['background']}
+        self.assertAlmostEqual(bg['mon7']['runningSeconds'], 25 * 60, delta=120)
+
+    def test_an_empty_credential_file_is_an_auth_failure_with_rows(self):
+        empty = self.path / 'empty.mcp'
+        empty.write_text('  \n')
+        out = self.run_cli('status', 'a1', env={'T3CTL_TOKEN_MODE': 'file', 'T3CTL_MCP_TOKEN_FILE': str(empty)})
+        self.assertEqual(out.returncode, 8)
+        self.assertEqual(self.lines(out.stdout)[0]['error']['code'], 'auth')
+        self.assertEqual(self.run_cli('last', 'test-thread', env={'T3CTL_TOKEN_MODE': 'file',
+                                                                  'T3CTL_MCP_TOKEN_FILE': str(empty)}).returncode, 8)
+
+    def test_list_all_project_by_id_with_a_shared_title(self):
+        self.server.state.projects = [{'id': 'project', 'title': 'repo', 'workspaceRoot': '/r', 'defaultModelSelection': None},
+                                      {'id': 'p2', 'title': 'repo', 'workspaceRoot': '/r2', 'defaultModelSelection': None}]
+        self.add_thread({'id': 'twin-project', 'title': '[test] other repo', 'projectId': 'p2', 'runs': []})
+        ids = {r['id'] for r in self.lines(self.run_cli('list', '--all', '--project', 'project').stdout)}
+        self.assertNotIn('twin-project', ids)
+        self.assertIn(DEEP, ids)
+        rows = self.lines(self.run_cli('list', '--all').stdout)
+        self.assertTrue(all('projectId' in r for r in rows))
+
+    def test_help_after_a_switch(self):
+        out = self.run_cli('new', 'project', 'x', '--plan', '--help')
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn('t3ctl new <project>', out.stdout)
+
+    def test_last_notes_a_runless_earlier_reply(self):
+        self.add_thread({'id': 'imported', 'title': '[test] imported',
+                         'runs': [{'id': 'r9', 'status': 'running', 'userMessageId': 'm9'}],
+                         'messages': [{'role': 'assistant', 'text': 'imported reply'},
+                                      {'id': 'm9', 'role': 'user', 'text': 'new', 'runId': 'r9'}]})
+        out = self.run_cli('last', 'imported')
+        self.assertEqual(out.stdout, 'imported reply\n')
+        self.assertIn('turn r9 is still running with no reply yet', out.stderr)
 
 
 if __name__ == '__main__':
