@@ -339,6 +339,7 @@ mcp_token() {
     [ "$TOKEN_MODE" = self ] || err auth 8 "cannot read $MCP_TOKEN_FILE (the MCP credential, root only; mint both with: systemctl start t3-token-renew)"
     mint_token mcp "" || die "could not mint the MCP credential"
   fi
+  [ -r "$MCP_TOKEN_FILE" ] || err auth 8 "cannot read $MCP_TOKEN_FILE (permission denied; the MCP credential is root only — run t3ctl as root)"
   local tok; tok=$(tr -d '[:space:]' < "$MCP_TOKEN_FILE")
   [ -n "$tok" ] || err auth 8 "$MCP_TOKEN_FILE holds no MCP credential (mint it: $( [ "$TOKEN_MODE" = self ] && echo 't3ctl token renew' || echo 'systemctl start t3-token-renew'))"
   printf '%s' "$tok"

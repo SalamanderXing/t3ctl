@@ -341,19 +341,22 @@ def full_thread(mcp, tid, with_error=False):
 
 
 def read_after(mcp, args, pos):
-    """t3_thread_read from after `pos`; pos < 0 = from the first item. T3 0.1.16 reads
-    newest-first when afterPosition is omitted and takes -1 for "from the start"; older
-    T3 rejects -1 and reads from the start without it. The answer is kept per session."""
+    """t3_thread_read from after `pos`; pos < 0 = from the first item.
+
+    Without afterPosition, T3 <= 0.1.9 reads from the start (and refuses -1), while
+    T3 >= 0.1.11 reads the NEWEST page (and takes -1 for "from the start"; both checked
+    in their contracts). Which one answered is read off the reply, never off an error:
+    a newest-first page starts past position 0 and names an earlierPosition."""
     if pos >= 0:
         return mcp.call("t3_thread_read", {**args, "afterPosition": pos})
-    if getattr(mcp, "minus_one", True):
-        try:
-            return mcp.call("t3_thread_read", {**args, "afterPosition": -1})
-        except ToolFailure as e:
-            if e.code not in ("invalid_request", "invalid_params", "tool_error"):
-                raise
-            mcp.minus_one = False
-    return mcp.call("t3_thread_read", args)
+    if getattr(mcp, "newest_first", False):
+        return mcp.call("t3_thread_read", {**args, "afterPosition": -1})
+    page = mcp.call("t3_thread_read", args)
+    items = page.get("items") or []
+    if items and (items[0].get("position") or 0) > 0 and page.get("earlierPosition") is not None:
+        mcp.newest_first = True
+        page = mcp.call("t3_thread_read", {**args, "afterPosition": -1})
+    return page
 
 
 def scan(mcp, tid, item_count, view, enough, cap=0, window=200):
@@ -812,14 +815,16 @@ def resolve(mcp, q):
     # The DB is checked current BEFORE its candidates are read, so a thread created after
     # that check is newer than the check (the same window a listing has).
     found = db_candidates(q) if db_readable() and db_is_this_servers(mcp) else None
-    if found and len(found) == 1:
-        try:   # the one match must exist, unarchived, on this server; else the listing decides
-            if detail(mcp, found[0][0])["thread"].get("archived"):
-                found = None
-        except ToolFailure as e:
-            if e.code != "thread_not_found":
-                raise
-            found = None
+    if found and len(found) <= 20:
+        # each match must exist, unarchived, on this server (a copy can lag an archive)
+        def live(tid):
+            try:
+                return not detail(mcp, tid)["thread"].get("archived")
+            except ToolFailure as e:
+                if e.code != "thread_not_found":
+                    raise
+                return False
+        found = [f for f in found if live(f[0])] or None
     if not found:
         # No usable DB, or no match in it: list. A miss is rare (a typo), and the
         # listing is what this server itself says.
@@ -902,10 +907,24 @@ def thread_status(mcp, q, stale=STALE_DEFAULT, now=None, resolved=False):
     wanted = {t["taskId"] for t in tasks if t.get("taskId") and not is_pr_watch(t)}
     starts = {}
 
+    whole = {}   # itemId → full text, for launch items cut off at T3's per-item cap
+
+    def full(i):
+        if not i.get("textTruncated") or i.get("type") not in ("command_execution", "dynamic_tool"):
+            return i
+        if i.get("itemId") not in whole:
+            if len(whole) >= 5:
+                return i
+            head = i.get("text") or ""
+            if i["type"] == "dynamic_tool" and '"Monitor"' not in head[:200]:
+                return i
+            whole[i.get("itemId")] = complete_text(mcp, tid, i)
+        return {**i, "text": whole[i.get("itemId")]}
+
     def enough(items):
         for i in items:
             for task_id in wanted:
-                if task_id not in starts and launches(i, task_id):
+                if task_id not in starts and launches(full(i), task_id):
                     starts[task_id] = parse_ts(i.get("updatedAt"))
         return wanted <= starts.keys() or len(items) >= START_SCAN
 

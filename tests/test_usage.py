@@ -473,6 +473,41 @@ class ReviewRound3Test(UsageCase):
         self.assertIn(DEEP, ids)
 
 
+class ReviewRound4Test(UsageCase):
+    """Regressions for review round 4 (gpt-6.2-sol)."""
+
+    def test_an_archived_match_among_several_db_matches_is_dropped(self):
+        self.add_thread({'id': TWIN, 'title': '[test] archived twin', 'archivedAt': stamp(1), 'runs': []})
+        db = self.path / 'lagging.sqlite'
+        with sqlite3.connect(db) as c:
+            c.execute('CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, title TEXT, '
+                      'archived_at TEXT, deleted_at TEXT, updated_at TEXT)')
+            c.executemany('INSERT INTO orchestration_v2_projection_threads VALUES (?,?,NULL,NULL,?)',
+                          [('test-thread', 'newest', self.thread['updatedAt']), (DEEP, 'deep', stamp(40)),
+                           (TWIN, 'archived on the server, not in this copy', stamp(30))])
+        out = self.run_cli('last', 'b6a8', '--json', env={'T3CTL_DB': str(db)})
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(json.loads(out.stdout)['threadId'], DEEP)
+
+    def test_a_monitor_launch_past_the_item_cap_is_read_whole(self):
+        script = 'x' * 60000
+        self.deep['pendingBackgroundTasks'].append({'taskId': 'monbig', 'kind': 'monitor', 'awaited': True})
+        self.deep['activity'].append({'type': 'dynamic_tool', 'runId': 'run-deep', 'updatedAt': stamp(15), 'text': json.dumps(
+            {'toolName': 'Monitor', 'input': {'command': script}, 'output': {'taskId': 'monbig'}}, indent=2)})
+        bg = {b['taskId']: b for b in self.lines(self.run_cli('status', 'b6a84073').stdout)[0]['background']}
+        self.assertAlmostEqual(bg['monbig']['runningSeconds'], 15 * 60, delta=120)
+
+    def test_an_unreadable_legacy_credential_is_exit_8(self):
+        cred = self.path / 'legacy.token'
+        cred.write_text('secret\n')
+        cred.chmod(0)
+        if os.access(cred, os.R_OK):
+            self.skipTest('running as root: every file is readable')
+        out = self.run_cli('--json-errors', 'list', '--all', env={'T3CTL_TOKEN_MODE': 'file', 'T3CTL_TOKEN_FILE': str(cred)})
+        self.assertEqual(out.returncode, 8, out.stderr)
+        self.assertEqual(json.loads(out.stderr.strip().splitlines()[-1])['error']['code'], 'auth')
+
+
 class McpReadsTest(unittest.TestCase):
     """t3-mcp against a stub with T3 0.1.16's read semantics (no afterPosition = NEWEST items)."""
 
@@ -484,43 +519,57 @@ class McpReadsTest(unittest.TestCase):
         cls.m = module_from_spec(spec_from_loader(loader.name, loader))
         loader.exec_module(cls.m)
 
-    def stub(self, items, accepts_minus_one=True):
+    def stub(self, items, newest_first=True, fail_first=None):
+        """T3 >= 0.1.11 (newest_first): no afterPosition = newest page with earlierPosition, -1 = start.
+        T3 <= 0.1.9: no afterPosition = from the start, -1 refused."""
         m = self.m
 
         class Stub:
             def __init__(self):
-                self.args = []
+                self.args, self.fail = [], fail_first
 
             def call(self, tool, args):
                 self.args.append(dict(args))
+                if self.fail:
+                    err, self.fail = self.fail, None
+                    raise err
                 after = args.get('afterPosition')
-                if after == -1 and not accepts_minus_one:
+                if after == -1 and not newest_first:
                     raise m.ToolFailure('invalid_request', 'afterPosition must be >= 0')
-                if after is None:   # newest-first page (0.1.16)
+                if after is None and newest_first:
                     page = items[-args['limit']:]
-                    return {'items': page, 'hasMore': False, 'nextPosition': page[-1]['position'] if page else None}
+                    return {'items': page, 'hasMore': False, 'nextPosition': page[-1]['position'],
+                            'earlierPosition': page[0]['position'] if page[0]['position'] > 0 else None}
+                after = -1 if after is None else after
                 rest = [i for i in items if i['position'] > after]
                 page = rest[:args['limit']]
                 return {'items': page, 'hasMore': len(rest) > len(page),
                         'nextPosition': page[-1]['position'] if page else None}
         return Stub()
 
-    def test_scan_reads_from_the_first_item_on_a_newest_first_server(self):
-        items = [{'position': i, 'type': 'command_execution', 'text': f'#{i}'} for i in range(150)]
-        stub = self.stub(items)
-        got = self.m.scan(stub, 't', 150, 'activity', lambda _: False, window=200)
-        self.assertEqual([i['position'] for i in got][:3], [0, 1, 2])
-        self.assertEqual(len(got), 150)
-        self.assertEqual(stub.args[0]['afterPosition'], -1)
+    def items(self, n):
+        return [{'position': i, 'type': 'command_execution', 'text': f'#{i}'} for i in range(n)]
 
-    def test_scan_on_an_older_server_without_minus_one(self):
-        items = [{'position': i, 'type': 'command_execution', 'text': f'#{i}'} for i in range(150)]
-        old = self.stub(items, accepts_minus_one=False)
-        old.call = (lambda orig: (lambda tool, args: orig(tool, args) if 'afterPosition' in args
-                                  else {'items': items[:args['limit']], 'hasMore': True, 'nextPosition': args['limit'] - 1}))(old.call)
-        got = self.m.scan(old, 't', 150, 'activity', lambda _: False, window=200)
-        self.assertEqual(len(got), 150)
-        self.assertEqual(got[0]['position'], 0)
+    def test_scan_reads_from_the_first_item_on_a_newest_first_server(self):
+        stub = self.stub(self.items(150))
+        got = self.m.scan(stub, 't', 150, 'activity', lambda _: False, window=200)
+        self.assertEqual(([i['position'] for i in got][:3], len(got)), ([0, 1, 2], 150))
+        self.assertEqual(stub.args[1]['afterPosition'], -1)   # detected from the reply, then from the start
+        self.m.scan(stub, 't', 150, 'activity', lambda _: False, window=200)
+        self.assertEqual(stub.args[-2]['afterPosition'], -1)   # remembered for the session
+
+    def test_scan_on_an_older_server_reads_from_the_start_without_minus_one(self):
+        stub = self.stub(self.items(150), newest_first=False)
+        got = self.m.scan(stub, 't', 150, 'activity', lambda _: False, window=200)
+        self.assertEqual((got[0]['position'], len(got)), (0, 150))
+        self.assertTrue(all(a.get('afterPosition') != -1 for a in stub.args))
+
+    def test_a_transient_failure_is_reported_not_reinterpreted(self):
+        stub = self.stub(self.items(150), fail_first=self.m.ToolFailure('tool_error', 'temporarily unavailable'))
+        with self.assertRaises(self.m.ToolFailure):
+            self.m.scan(stub, 't', 150, 'activity', lambda _: False, window=200)
+        got = self.m.scan(stub, 't', 150, 'activity', lambda _: False, window=200)   # recovered: whole thread
+        self.assertEqual((got[0]['position'], len(got)), (0, 150))
 
     def test_monitor_launch_cut_off_at_the_item_cap(self):
         text = json.dumps({'toolName': 'Monitor', 'input': {'command': 'x'}, 'output': {'taskId': 'mon9', 'timeoutMs': 1}}, indent=2)

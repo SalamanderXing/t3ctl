@@ -37,7 +37,10 @@ token() {
     [ "$TOKEN_MODE" = self ] || err auth 8 "cannot read $TOKEN_FILE (root only; mint with: systemctl start t3-token-renew)"
     mint_token rpc "" || die "could not mint a t3 session token"
   fi
-  tr -d '[:space:]' < "$TOKEN_FILE"
+  [ -r "$TOKEN_FILE" ] || err auth 8 "cannot read $TOKEN_FILE (permission denied; the legacy credential is root only — run t3ctl as root)"
+  local tok; tok=$(tr -d '[:space:]' < "$TOKEN_FILE")
+  [ -n "$tok" ] || err auth 8 "$TOKEN_FILE holds no credential (mint it: $( [ "$TOKEN_MODE" = self ] && echo 't3ctl token renew' || echo 'systemctl start t3-token-renew'))"
+  printf '%s' "$tok"
 }
 
 api() { # api METHOD PATH [JSON_BODY]
