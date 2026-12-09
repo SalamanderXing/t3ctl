@@ -372,7 +372,8 @@ class ReviewRound2Test(UsageCase):
 
     def test_pr_watch_age_comes_from_watch_started_at(self):
         self.add_thread({'id': 'prw', 'title': '[test] parked', 'runs': [{'id': 'rp', 'status': 'completed', 'userMessageId': 'mp'}],
-                         'pullRequests': [{'number': 7, 'state': 'open', 'watching': True, 'watchStartedAt': stamp(30)}],
+                         'pullRequests': [{'host': 'github.com', 'repository': 'o/r', 'number': 7, 'state': 'open',
+                                           'watching': True, 'watchStartedAt': stamp(30)}],
                          'pendingBackgroundTasks': [{'taskId': 'pull-request-watch:github.com/o/r#7', 'kind': 'monitor',
                                                      'awaited': True, 'description': 'Watching pull request #7'}]})
         [bg] = self.lines(self.run_cli('status', 'prw').stdout)[0]['background']
@@ -421,6 +422,114 @@ class ReviewRound2Test(UsageCase):
         out = self.run_cli('last', 'imported')
         self.assertEqual(out.stdout, 'imported reply\n')
         self.assertIn('turn r9 is still running with no reply yet', out.stderr)
+
+
+class ReviewRound3Test(UsageCase):
+    """Regressions for review round 3 (gpt-6.2-sol)."""
+
+    def test_an_archived_single_db_match_is_not_taken(self):
+        self.thread['updatedAt'] = stamp(0)
+        self.add_thread({'id': TWIN, 'title': '[test] archived twin', 'archivedAt': stamp(1), 'runs': []})
+        db = self.path / 'live.sqlite'
+        with sqlite3.connect(db) as c:
+            c.execute('CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, title TEXT, '
+                      'archived_at TEXT, deleted_at TEXT, updated_at TEXT)')
+            c.executemany('INSERT INTO orchestration_v2_projection_threads VALUES (?,?,NULL,NULL,?)',
+                          [('test-thread', 'newest', self.thread['updatedAt']), (TWIN, 'archived since the copy', stamp(30))])
+        out = self.run_cli('last', 'b6a8ff', '--json', env={'T3CTL_DB': str(db)})
+        self.assertEqual(out.returncode, 3, out.stderr)   # the listing (unarchived) decides: no match
+
+    def test_status_finds_the_latest_run_behind_many_held_runs(self):
+        runs = [{'id': 'r0', 'status': 'completed', 'userMessageId': 'm0', 'startedAt': stamp(10)}]
+        runs += [{'id': f'h{i}', 'status': 'queued', 'userMessageId': f'mh{i}', 'held': True, 'neverStarted': True}
+                 for i in range(12)]
+        self.add_thread({'id': 'many', 'title': '[test] many held', 'runs': runs})
+        line = self.lines(self.run_cli('status', 'many').stdout)[0]
+        self.assertEqual((line['turnId'], line['runStatus']), ('r0', 'completed'))
+        self.assertIsNotNone(line['turnStartedAt'])
+
+    def test_each_pr_watch_gets_its_own_age(self):
+        self.add_thread({'id': 'two', 'title': '[test] two watches', 'runs': [{'id': 'r', 'status': 'completed', 'userMessageId': 'm'}],
+                         'pullRequests': [{'host': 'github.com', 'repository': 'o/r', 'number': 7, 'watching': True,
+                                           'watchStartedAt': stamp(30)},
+                                          {'host': 'github.com', 'repository': 'o/r', 'number': 8, 'watching': True,
+                                           'watchStartedAt': stamp(10)}],
+                         'pendingBackgroundTasks': [{'taskId': 'pull-request-watch:github.com/o/r#7', 'kind': 'monitor', 'awaited': True},
+                                                    {'taskId': 'pull-request-watch:github.com/o/r#8', 'kind': 'monitor', 'awaited': True}]})
+        ages = {b['taskId'][-1]: b['runningSeconds'] for b in self.lines(self.run_cli('status', 'two').stdout)[0]['background']}
+        self.assertAlmostEqual(ages['7'], 1800, delta=120)
+        self.assertAlmostEqual(ages['8'], 600, delta=120)
+
+    def test_a_crlf_only_credential_is_an_auth_failure(self):
+        cred = self.path / 'crlf.mcp'
+        cred.write_bytes(b' \r\n')
+        out = self.run_cli('status', 'a1', env={'T3CTL_TOKEN_MODE': 'file', 'T3CTL_MCP_TOKEN_FILE': str(cred)})
+        self.assertEqual(out.returncode, 8)
+        self.assertEqual(self.lines(out.stdout)[0]['error']['code'], 'auth')
+
+    def test_an_inherited_pid_is_not_a_project_filter(self):
+        self.server.state.projects = [{'id': 'project', 'title': 'repo', 'workspaceRoot': '/r', 'defaultModelSelection': None}]
+        ids = {r['id'] for r in self.lines(self.run_cli('list', '--all', env={'PID': 'anything'}).stdout)}
+        self.assertIn(DEEP, ids)
+
+
+class McpReadsTest(unittest.TestCase):
+    """t3-mcp against a stub with T3 0.1.16's read semantics (no afterPosition = NEWEST items)."""
+
+    @classmethod
+    def setUpClass(cls):
+        from importlib.machinery import SourceFileLoader
+        from importlib.util import module_from_spec, spec_from_loader
+        loader = SourceFileLoader('t3mcp_under_test', str(Path(CLI).parent / 't3-mcp'))
+        cls.m = module_from_spec(spec_from_loader(loader.name, loader))
+        loader.exec_module(cls.m)
+
+    def stub(self, items, accepts_minus_one=True):
+        m = self.m
+
+        class Stub:
+            def __init__(self):
+                self.args = []
+
+            def call(self, tool, args):
+                self.args.append(dict(args))
+                after = args.get('afterPosition')
+                if after == -1 and not accepts_minus_one:
+                    raise m.ToolFailure('invalid_request', 'afterPosition must be >= 0')
+                if after is None:   # newest-first page (0.1.16)
+                    page = items[-args['limit']:]
+                    return {'items': page, 'hasMore': False, 'nextPosition': page[-1]['position'] if page else None}
+                rest = [i for i in items if i['position'] > after]
+                page = rest[:args['limit']]
+                return {'items': page, 'hasMore': len(rest) > len(page),
+                        'nextPosition': page[-1]['position'] if page else None}
+        return Stub()
+
+    def test_scan_reads_from_the_first_item_on_a_newest_first_server(self):
+        items = [{'position': i, 'type': 'command_execution', 'text': f'#{i}'} for i in range(150)]
+        stub = self.stub(items)
+        got = self.m.scan(stub, 't', 150, 'activity', lambda _: False, window=200)
+        self.assertEqual([i['position'] for i in got][:3], [0, 1, 2])
+        self.assertEqual(len(got), 150)
+        self.assertEqual(stub.args[0]['afterPosition'], -1)
+
+    def test_scan_on_an_older_server_without_minus_one(self):
+        items = [{'position': i, 'type': 'command_execution', 'text': f'#{i}'} for i in range(150)]
+        old = self.stub(items, accepts_minus_one=False)
+        old.call = (lambda orig: (lambda tool, args: orig(tool, args) if 'afterPosition' in args
+                                  else {'items': items[:args['limit']], 'hasMore': True, 'nextPosition': args['limit'] - 1}))(old.call)
+        got = self.m.scan(old, 't', 150, 'activity', lambda _: False, window=200)
+        self.assertEqual(len(got), 150)
+        self.assertEqual(got[0]['position'], 0)
+
+    def test_monitor_launch_cut_off_at_the_item_cap(self):
+        text = json.dumps({'toolName': 'Monitor', 'input': {'command': 'x'}, 'output': {'taskId': 'mon9', 'timeoutMs': 1}}, indent=2)
+        self.assertTrue(self.m.launches({'type': 'dynamic_tool', 'text': text[:-12]}, 'mon9'))
+        self.assertFalse(self.m.launches({'type': 'dynamic_tool', 'text': json.dumps(
+            {'toolName': 'TaskOutput', 'input': {'task_id': 'mon9'}})}, 'mon9'))
+        self.assertTrue(self.m.launches({'type': 'command_execution', 'text':
+                                         '$ sleep 9\nCommand running in background with ID: bg1. Output is …'}, 'bg1'))
+        self.assertFalse(self.m.launches({'type': 'command_execution', 'text': '$ cat bg1.output'}, 'bg1'))
 
 
 if __name__ == '__main__':

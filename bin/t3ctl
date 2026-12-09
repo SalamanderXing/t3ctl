@@ -289,7 +289,7 @@ mint_token() {
     flock -w 60 9 || { echo "t3ctl: could not lock $file.lock" >&2; exit 1; }
     # Someone else may have rotated while we waited for the lock.
     if [ -s "$file" ]; then
-      cur=$(tr -d ' \t\n' < "$file")
+      cur=$(tr -d '[:space:]' < "$file")
       if [ -n "$cur" ] && [ "$cur" != "$failed" ] && probe_token "$kind" "$cur"; then
         echo "t3ctl: $kind token already rotated by another process" >&2
         exit 0
@@ -339,7 +339,7 @@ mcp_token() {
     [ "$TOKEN_MODE" = self ] || err auth 8 "cannot read $MCP_TOKEN_FILE (the MCP credential, root only; mint both with: systemctl start t3-token-renew)"
     mint_token mcp "" || die "could not mint the MCP credential"
   fi
-  local tok; tok=$(tr -d ' \t\n' < "$MCP_TOKEN_FILE")
+  local tok; tok=$(tr -d '[:space:]' < "$MCP_TOKEN_FILE")
   [ -n "$tok" ] || err auth 8 "$MCP_TOKEN_FILE holds no MCP credential (mint it: $( [ "$TOKEN_MODE" = self ] && echo 't3ctl token renew' || echo 'systemctl start t3-token-renew'))"
   printf '%s' "$tok"
 }
@@ -620,7 +620,7 @@ cmd_list() {
   # Default = the app's inbox (unsettled, non-archived): a bare `list` on a
   # long-lived box otherwise returns every thread ever (870 rows). --unarchived
   # is the pre-v0.5 default (settled + unsettled, archived excluded).
-  local filter="" rows tag=false project="" since="" stale="" scope=(--all-projects) narrow=()
+  local filter="" rows tag=false project="" since="" stale="" scope=(--all-projects) narrow=() PID="" PROJECT=""
   while [ $# -gt 0 ]; do case $1 in
     --all|--active|--unsettled|--unarchived)
       [ -z "$filter" ] || die "list takes one of --unsettled|--unarchived|--active|--all"
@@ -1259,9 +1259,9 @@ cmd_token() {
       local code="" mvalid=false
       if [ -s "$TOKEN_FILE" ]; then
         code=$(curl -s -m 15 -o /dev/null -w '%{http_code}' \
-          -H @<(auth_hdr "$(tr -d ' \t\n' < "$TOKEN_FILE")") -H "$PROTO_HDR" "$BASE/api/orchestration/shell" || echo 000)
+          -H @<(auth_hdr "$(tr -d '[:space:]' < "$TOKEN_FILE")") -H "$PROTO_HDR" "$BASE/api/orchestration/shell" || echo 000)
       fi
-      [ -s "$MCP_TOKEN_FILE" ] && probe_token mcp "$(tr -d ' \t\n' < "$MCP_TOKEN_FILE")" && mvalid=true
+      [ -s "$MCP_TOKEN_FILE" ] && probe_token mcp "$(tr -d '[:space:]' < "$MCP_TOKEN_FILE")" && mvalid=true
       jq -cn --arg f "$TOKEN_FILE" --arg sid "$(cat "$SESSION_FILE" 2>/dev/null)" --arg code "$code" --arg mode "$TOKEN_MODE" \
              --arg mf "$MCP_TOKEN_FILE" --arg msid "$(cat "$MCP_SESSION_FILE" 2>/dev/null)" --argjson mvalid "$mvalid" --arg access "$MCP_ACCESS" '
         {tokenFile:$f, sessionId:$sid,
@@ -1269,8 +1269,8 @@ cmd_token() {
          mcp:{tokenFile:$mf, sessionId:$msid, valid:$mvalid, access:$access}}';;
     renew)
       [ "$TOKEN_MODE" = self ] || die "T3CTL_TOKEN_MODE=$TOKEN_MODE: this box rotates the tokens with t3-token-renew (systemctl start t3-token-renew)"
-      mint_token rpc "$(tr -d ' \t\n' < "$TOKEN_FILE" 2>/dev/null)" || exit $?
-      mint_token mcp "$(tr -d ' \t\n' < "$MCP_TOKEN_FILE" 2>/dev/null)" || exit $?
+      mint_token rpc "$(tr -d '[:space:]' < "$TOKEN_FILE" 2>/dev/null)" || exit $?
+      mint_token mcp "$(tr -d '[:space:]' < "$MCP_TOKEN_FILE" 2>/dev/null)" || exit $?
       jq -cn --arg f "$TOKEN_FILE" --arg sid "$(cat "$SESSION_FILE" 2>/dev/null)" \
              --arg mf "$MCP_TOKEN_FILE" --arg msid "$(cat "$MCP_SESSION_FILE" 2>/dev/null)" \
         '{tokenFile:$f, sessionId:$sid, renewed:true, mcp:{tokenFile:$mf, sessionId:$msid, renewed:true}}';;

@@ -340,6 +340,22 @@ def full_thread(mcp, tid, with_error=False):
     return add_last_error(mcp, thread) if with_error else thread
 
 
+def read_after(mcp, args, pos):
+    """t3_thread_read from after `pos`; pos < 0 = from the first item. T3 0.1.16 reads
+    newest-first when afterPosition is omitted and takes -1 for "from the start"; older
+    T3 rejects -1 and reads from the start without it. The answer is kept per session."""
+    if pos >= 0:
+        return mcp.call("t3_thread_read", {**args, "afterPosition": pos})
+    if getattr(mcp, "minus_one", True):
+        try:
+            return mcp.call("t3_thread_read", {**args, "afterPosition": -1})
+        except ToolFailure as e:
+            if e.code not in ("invalid_request", "invalid_params", "tool_error"):
+                raise
+            mcp.minus_one = False
+    return mcp.call("t3_thread_read", args)
+
+
 def scan(mcp, tid, item_count, view, enough, cap=0, window=200):
     """Tail of a thread's timeline: widen the window until enough(items) or position 0.
 
@@ -352,9 +368,7 @@ def scan(mcp, tid, item_count, view, enough, cap=0, window=200):
         while True:
             args = {"threadId": tid, "view": view, "limit": PAGE,
                     "maxCharsPerItem": cap if 0 < cap <= MAX_CHARS else MAX_CHARS}
-            if pos >= 0:   # the schema has no -1: omitting it reads from the start
-                args["afterPosition"] = pos
-            page = mcp.call("t3_thread_read", args)
+            page = read_after(mcp, args, pos)
             items += page.get("items", [])
             if not page.get("hasMore") or page.get("nextPosition") is None or page["nextPosition"] <= pos:
                 break
@@ -750,6 +764,11 @@ def db_candidates(q):
         return None
 
 
+def db_readable():
+    path = os.environ.get("T3CTL_DB")
+    return bool(path) and os.environ.get("T3CTL_RESOLVE_DB") != "0" and os.path.isfile(path)
+
+
 def db_is_this_servers(mcp):
     """T3CTL_DB could be another T3's database, or a copy. Trust it only when it is current:
     it holds the thread this server most recently updated, at least as recently as the
@@ -790,12 +809,13 @@ def resolve(mcp, q):
     except ToolFailure as e:
         if e.code != "thread_not_found":
             raise
-    found = db_candidates(q)
-    if found and not db_is_this_servers(mcp):
-        found = None
+    # The DB is checked current BEFORE its candidates are read, so a thread created after
+    # that check is newer than the check (the same window a listing has).
+    found = db_candidates(q) if db_readable() and db_is_this_servers(mcp) else None
     if found and len(found) == 1:
-        try:   # the one match must exist on this server; else what the server lists decides
-            detail(mcp, found[0][0])
+        try:   # the one match must exist, unarchived, on this server; else the listing decides
+            if detail(mcp, found[0][0])["thread"].get("archived"):
+                found = None
         except ToolFailure as e:
             if e.code != "thread_not_found":
                 raise
@@ -836,8 +856,8 @@ def launches(item, task_id):
     if item.get("type") == "dynamic_tool":   # {"toolName": "Monitor", "input": {…}, "output": {"taskId": …}}
         try:
             body = json.loads(text)
-        except ValueError:
-            return False
+        except ValueError:   # cut off at the item cap: the output object comes after the input
+            return re.search(r'"output"\s*:\s*\{[^{}]*?"taskId"\s*:\s*"%s"' % re.escape(task_id), text) is not None
         out = body.get("output") if isinstance(body, dict) else None
         return isinstance(out, dict) and out.get("taskId") == task_id
     return False
@@ -869,7 +889,7 @@ def thread_status(mcp, q, stale=STALE_DEFAULT, now=None, resolved=False):
     null when that item is more than START_SCAN items back)."""
     now = now or time.time()
     tid = q if resolved else resolve(mcp, q)
-    d = detail(mcp, tid, runs=10)   # held (queued) runs can be newer than latestRunId
+    d = detail(mcp, tid, runs=50)   # held (queued) runs can be newer than latestRunId; 50 is T3's maximum
     raw = d["thread"]
     thread = add_pending(mcp, thread_from_detail(raw))
     runs = sorted(d.get("recentRuns") or [], key=lambda r: r.get("ordinal", 0))
@@ -889,7 +909,7 @@ def thread_status(mcp, q, stale=STALE_DEFAULT, now=None, resolved=False):
                     starts[task_id] = parse_ts(i.get("updatedAt"))
         return wanted <= starts.keys() or len(items) >= START_SCAN
 
-    items = scan(mcp, tid, raw.get("itemCount", 0), "activity", enough, cap=2000, window=TAIL_ITEMS) \
+    items = scan(mcp, tid, raw.get("itemCount", 0), "activity", enough, cap=MAX_CHARS, window=TAIL_ITEMS) \
         if raw.get("itemCount") else []
     tail = items[-TAIL_ITEMS:]
     stamps = [x for x in (parse_ts(i.get("updatedAt")) for i in tail) if x is not None]
@@ -908,13 +928,16 @@ def thread_status(mcp, q, stale=STALE_DEFAULT, now=None, resolved=False):
                                               "runLimit": 1})["thread"].get("pullRequests")
         except (ToolFailure, KeyError, TypeError):
             prs = None
-    watch_started = [parse_ts(pr.get("watchStartedAt")) for pr in prs or []
-                     if isinstance(pr, dict) and pr.get("watching") and pr.get("watchStartedAt")]
+    watch_started = {}   # T3 names a watch's task pull-request-watch:<host>/<repository>#<number>
+    for pr in prs or []:
+        if isinstance(pr, dict) and pr.get("watching") and pr.get("watchStartedAt"):
+            key = f"{PR_WATCH_TASK}{pr.get('host', 'github.com')}/{pr.get('repository', '')}#{pr.get('number')}".lower()
+            watch_started[key] = parse_ts(pr["watchStartedAt"])
     background = []
     for t in tasks:
         since = starts.get(t.get("taskId"))
-        if since is None and is_pr_watch(t) and len(watch_started) == 1:
-            since = watch_started[0]   # T3 lists the watch's start on the thread (when it does)
+        if since is None and is_pr_watch(t):
+            since = watch_started.get(str(t.get("taskId")).lower())
         background.append({"taskId": t.get("taskId"), "kind": task_kind(t), "awaited": bool(t.get("awaited")),
                            "description": (t.get("description") or "")[:300] or None,
                            "startedAt": iso(since), "runningSeconds": ago(since, now)})

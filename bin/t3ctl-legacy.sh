@@ -37,7 +37,7 @@ token() {
     [ "$TOKEN_MODE" = self ] || err auth 8 "cannot read $TOKEN_FILE (root only; mint with: systemctl start t3-token-renew)"
     mint_token rpc "" || die "could not mint a t3 session token"
   fi
-  tr -d ' \t\n' < "$TOKEN_FILE"
+  tr -d '[:space:]' < "$TOKEN_FILE"
 }
 
 api() { # api METHOD PATH [JSON_BODY]
