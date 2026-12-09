@@ -7,12 +7,15 @@ same box, and lets those threads call the agent back. Extracted from the
 versioned thing.
 
 ```
-bin/t3ctl                 the CLI (JSON/JSONL out): projects, models, list, new, say, last,
-                          show, search, watch, origins, answer, approvals, approve, approve-callbacks,
-                          settle/unsettle, interrupt/stop/rm, selftest, contract-check
+bin/t3ctl                 the CLI (JSON/JSONL out): projects, models, list, slots, new, say,
+                          status, set-model, last, show, search, watch, origins, answer,
+                          approvals, approve, approve-callbacks, settle/unsettle,
+                          interrupt/stop/rm, selftest, contract-check
                           (`list` with no flag is the app's inbox — unsettled,
                           unarchived; `--unarchived` is every non-archived
-                          thread, `--all` adds archived, `--active` only in-flight)
+                          thread, `--all` adds archived, `--active` only in-flight;
+                          `--tag`, `--project P`, `--since 2d` narrow it,
+                          `--stale 30m` lists stuck active threads)
 bin/t3-mcp                T3's orchestration MCP endpoint (POST /mcp; stdlib Python):
                           the transport for everything MCP covers (since v0.6.0)
 bin/t3ctl-legacy.sh       the part of t3ctl still on T3's private API (sourced):
@@ -149,6 +152,32 @@ ceiling `T3CTL_MCP_ACCESS` — `auto` while `T3CTL_ALLOW_FULL_ACCESS=0`.
   `command_execution` item with the same native tool id), never the model's
   description of it — MCP cannot correlate the two, so approvals stay on the
   legacy path.
+
+## Status, ids, exit codes (v0.8.0)
+
+- `t3ctl status <thread>...` prints one JSON line per thread: T3's `status`,
+  `turn`/`turnId`/`runStatus`, turn age, `lastActivityAt` (the newest timeline
+  item), `current` (a running foreground command), `waitingOn`/`waiting` (what
+  the app shows as "Waiting · <command> · 58m"), `background` (pending
+  background tasks and their runtime, from T3's `pendingBackgroundTasks`; a
+  task's start is the timeline item that names it), pending requests,
+  `lastError` and `stalled` (active, no activity for `--stale`, default 30m).
+  A thread that fails is an `{"query","error"}` line; the batch carries on.
+  T3 exposes no process id or CPU for background work, so neither is reported.
+- `t3ctl list --active --stale 30m` lists the stalled active threads the same way.
+- Thread ids: a unique prefix works, and for `mcp:launch:<hex>` threads the
+  hex alone does. With `T3CTL_DB` readable (T3's `statev2.sqlite`), a prefix
+  is looked up through the threads table's primary key (milliseconds);
+  without it t3ctl lists every thread, as before.
+- `t3ctl set-model <thread> [<instanceId> <model> [opt=value ...]]` sets (or,
+  with only the thread, prints) a thread's model selection; `true`/`false`
+  values become booleans. A change T3 refuses because background work is
+  running exits 9 and names that work (so does `say --model`).
+- Exit codes: 0 ok, 1 other, 3 not found, 4 ambiguous, 5 running cap full (the
+  refusal sentence is unchanged), 6 moved past `--expect-turn`, 7 T3
+  unreachable, 8 credential refused/unreadable, 9 busy. `--json-errors` (first
+  argument) or `T3CTL_JSON_ERRORS=1` adds `{"error":{"code","exit","message"}}`
+  on stderr. `t3ctl <command> --help` and `t3ctl --version` work.
 
 ## Coupling to T3
 

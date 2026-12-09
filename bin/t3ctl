@@ -43,6 +43,15 @@
 #     origins (unattended webhook lanes), see origin_gate below.
 #   - say --expect-turn refuses once the thread moved past the turn read.
 set -uo pipefail
+T3CTL_VERSION=0.8.0
+
+# Exit codes (also in usage and README). A caller can branch on these instead
+# of matching English; with --json-errors (or T3CTL_JSON_ERRORS=1) the error
+# is also one JSON line on stderr: {"error":{"code","exit","message"}}.
+#   0 ok   1 any other error   3 not_found   4 ambiguous   5 cap_full
+#   6 moved_past_turn   7 unreachable   8 auth   9 busy (background work would be ended)
+JSON_ERRORS=${T3CTL_JSON_ERRORS:-0}
+if [ "${1:-}" = --json-errors ]; then JSON_ERRORS=1; shift; fi
 
 # shellcheck disable=SC1090
 T3CTL_CONF=${T3CTL_CONF:-/etc/t3ctl.conf}
@@ -95,20 +104,59 @@ ACTIVE_STATUSES=preparing,queued,starting,running,waiting
 HERE=$(dirname "${BASH_SOURCE[0]}")
 T3MCP=$HERE/t3-mcp
 
-die() { echo "t3ctl: $*" >&2; exit 1; }
+# err CODE EXIT MESSAGE… — the one way t3ctl fails. The text form is unchanged
+# ("t3ctl: <message>"); callers that match those sentences keep working.
+err() {
+  local code=$1 rc=$2; shift 2
+  if [ "$JSON_ERRORS" = 1 ]; then
+    jq -cn --arg c "$code" --argjson x "$rc" --arg m "$*" '{error:{code:$c, exit:$x, message:$m}}' >&2 2>/dev/null \
+      || echo "t3ctl: $*" >&2
+  else
+    echo "t3ctl: $*" >&2
+  fi
+  exit "$rc"
+}
+die() { err error 1 "$@"; }
 
-usage() {
+usage() { usage_text; exit 0; }
+
+command_help() { # $1 command → its block of the usage text (the whole text if none matches)
+  local block
+  block=$(usage_text | awk -v c="$1" '
+    $0 ~ "^  t3ctl " c "( |$)" { p = 1; print; next }
+    p && /^        / { print; next }
+    { p = 0 }')
+  if [ -n "$block" ]; then printf '%s\n' "$block"; else usage_text; fi
+  exit 0
+}
+
+usage_text() {
   cat <<'EOF'
 t3ctl — drive T3 Code sessions (JSON/JSONL output)
 
   t3ctl projects                          projects (id, title, workspaceRoot)
   t3ctl models                            model selections usable with --model
   t3ctl list [--unarchived|--active|--all] threads (JSONL). Default = the app's
-                                          inbox (unsettled, unarchived; --unsettled
-                                          is an alias); --unarchived every
+        [--tag] [--project P] [--since D]  inbox (unsettled, unarchived; --unsettled
+        [--stale D]                       is an alias); --unarchived every
                                           non-archived thread, settled too;
                                           --active only running/attention;
-                                          --all everything, archived included
+                                          --all everything, archived included.
+                                          --tag: only $T3CTL_TAG threads; --project P;
+                                          --since 2d|ISO: updated since (stops paging
+                                          early). --stale 30m: the active threads with
+                                          no activity for that long, as `status` lines
+  t3ctl status <thread>... [--stale D]    what each thread is doing now, one JSON line
+                                          each: status, turn + age, lastActivityAt,
+                                          current item, waitingOn ("Waiting · … · 58m"),
+                                          background tasks + runtime, pending requests,
+                                          lastError, stalled (no activity for --stale,
+                                          default 30m). A failed thread is an
+                                          {"query","error":{code,exit,message}} line
+  t3ctl set-model <thread> [<instanceId> <model> [opt=value ...]]
+                                          set a thread's model (e.g. claudeAgent
+                                          claude-opus-5-5 effort=high); with only the
+                                          thread, print its current selection
   t3ctl slots                             the running cap's count as `new` checks it:
                                           {running, limit, free, parkedOnPullRequestWatch}
                                           (a turn waiting only on a PR watch holds no slot)
@@ -162,17 +210,25 @@ t3ctl — drive T3 Code sessions (JSON/JSONL output)
   t3ctl interrupt <thread> [--force]      interrupt the running turn
   t3ctl stop <thread> [--force]           stop the provider session
   t3ctl rm <thread> [--force]             delete the thread
+  t3ctl --version                         print the version
+  t3ctl <command> --help                  that command's usage
+
+Exit codes: 0 ok, 1 other error, 3 not found, 4 ambiguous id, 5 running cap
+full, 6 thread moved past --expect-turn, 7 T3 unreachable, 8 credential
+refused/unreadable, 9 busy (background work a model change would end).
+--json-errors (first argument) or T3CTL_JSON_ERRORS=1 adds one JSON error
+line on stderr: {"error":{"code","exit","message"}}.
 
 Message text is capped at T3CTL_TEXT_CAP chars (default 3000 on a terminal,
 unlimited when piped; 0 = unlimited).
-<thread> and <project> accept a full id, a unique id prefix, or (projects)
-an exact title / workspaceRoot basename. Modes: approval-required,
+<thread> and <project> accept a full id, a unique id prefix (for threads
+the mcp:launch: part may be left out: `b6a84073`), or (projects) an exact
+title / workspaceRoot basename. Modes: approval-required,
 auto-accept-edits, auto, full-access. --model takes a model name or
 instance id from `t3ctl models` (e.g. codex, claude-opus-5), or a literal
 instanceId:model pair (claudeAgent:claude-opus-5-5) on a fresh server;
 without it the project default is used. Tag = T3CTL_TAG.
 EOF
-  exit 0
 }
 
 for c in curl jq uuidgen flock python3; do command -v "$c" >/dev/null || die "missing dependency: $c"; done
@@ -233,7 +289,7 @@ mint_token() {
     flock -w 60 9 || { echo "t3ctl: could not lock $file.lock" >&2; exit 1; }
     # Someone else may have rotated while we waited for the lock.
     if [ -s "$file" ]; then
-      cur=$(tr -d ' \t\n' < "$file")
+      cur=$(tr -d '[:space:]' < "$file")
       if [ -n "$cur" ] && [ "$cur" != "$failed" ] && probe_token "$kind" "$cur"; then
         echo "t3ctl: $kind token already rotated by another process" >&2
         exit 0
@@ -267,8 +323,8 @@ mint_token() {
       || { echo "t3ctl: freshly minted $kind token failed its probe against $BASE (t3 down, or the API changed after a t3 bump — run t3ctl contract-check)" >&2; exit 1; }
     old_sid=$(cat "$sfile" 2>/dev/null || true)
     umask 077
-    printf '%s\n' "$tok" > "$file.tmp" && mv "$file.tmp" "$file" || exit 1
-    printf '%s\n' "$sid" > "$sfile.tmp" && mv "$sfile.tmp" "$sfile" || exit 1
+    printf '%s\n' "$tok" > "$file.tmp" && mv "$file.tmp" "$file" || exit $?
+    printf '%s\n' "$sid" > "$sfile.tmp" && mv "$sfile.tmp" "$sfile" || exit $?
     if [ -n "$old_sid" ] && [ "$old_sid" != "$sid" ]; then
       t3cli auth session revoke "$old_sid" >/dev/null 2>&1 \
         || echo "t3ctl: warning: could not revoke previous $kind session $old_sid (it expires by TTL)" >&2
@@ -280,10 +336,13 @@ mint_token() {
 mcp_token() {
   if [ -n "${MCP_PINNED:-}" ]; then printf '%s' "$MCP_PINNED"; return 0; fi
   if [ ! -s "$MCP_TOKEN_FILE" ]; then
-    [ "$TOKEN_MODE" = self ] || die "cannot read $MCP_TOKEN_FILE (the MCP credential, root only; mint both with: systemctl start t3-token-renew)"
+    [ "$TOKEN_MODE" = self ] || err auth 8 "cannot read $MCP_TOKEN_FILE (the MCP credential, root only; mint both with: systemctl start t3-token-renew)"
     mint_token mcp "" || die "could not mint the MCP credential"
   fi
-  tr -d ' \t\n' < "$MCP_TOKEN_FILE"
+  [ -r "$MCP_TOKEN_FILE" ] || err auth 8 "cannot read $MCP_TOKEN_FILE (permission denied; the MCP credential is root only — run t3ctl as root)"
+  local tok; tok=$(tr -d '[:space:]' < "$MCP_TOKEN_FILE")
+  [ -n "$tok" ] || err auth 8 "$MCP_TOKEN_FILE holds no MCP credential (mint it: $( [ "$TOKEN_MODE" = self ] && echo 't3ctl token renew' || echo 'systemctl start t3-token-renew'))"
+  printf '%s' "$tok"
 }
 
 # shellcheck source=t3ctl-legacy.sh
@@ -297,14 +356,14 @@ mcp_token() {
 # a refused credential never reached a handler, so the retry is safe.
 mcp_raw() {
   local tok errf inf="" attempt
-  tok=$(mcp_token) || exit 1
+  tok=$(mcp_token) || exit $?
   errf=$(mktemp)
   if printf '%s\n' "$@" | grep -qx -- -; then inf=$(mktemp); cat > "$inf"; fi
   for attempt in 1 2; do
     if [ -n "$inf" ]; then
-      MCP_OUT=$(T3CTL_URL="$BASE" T3CTL_MCP_BEARER="$tok" "$T3MCP" "$@" 2>"$errf" <"$inf"); MCP_RC=$?
+      MCP_OUT=$(T3CTL_URL="$BASE" T3CTL_MCP_BEARER="$tok" T3CTL_DB="$DB" "$T3MCP" "$@" 2>"$errf" <"$inf"); MCP_RC=$?
     else
-      MCP_OUT=$(T3CTL_URL="$BASE" T3CTL_MCP_BEARER="$tok" "$T3MCP" "$@" 2>"$errf"); MCP_RC=$?
+      MCP_OUT=$(T3CTL_URL="$BASE" T3CTL_MCP_BEARER="$tok" T3CTL_DB="$DB" "$T3MCP" "$@" 2>"$errf"); MCP_RC=$?
     fi
     MCP_ERR=$(cat "$errf")
     if [ "$MCP_RC" = 3 ] && [[ $MCP_ERR == *"HTTP 401"* || $MCP_ERR == *"HTTP 403"* ]] && [ -n "${MCP_PINNED:-}" ]; then
@@ -315,7 +374,7 @@ mcp_raw() {
     fi
     if [ "$MCP_RC" = 3 ] && [[ $MCP_ERR == *"HTTP 401"* || $MCP_ERR == *"HTTP 403"* ]] && [ "$TOKEN_MODE" = self ] && [ "$attempt" = 1 ]; then
       mint_token mcp "$tok" || { rm -f "$errf" ${inf:+"$inf"}; die "MCP refused the credential and re-minting it failed"; }
-      tok=$(mcp_token) || exit 1
+      tok=$(mcp_token) || exit $?
       continue
     fi
     break
@@ -333,14 +392,15 @@ mcp_fail() { # $1 = what was attempted; reads MCP_RC/MCP_ERR → a clear t3ctl: 
          runtime_mode_escalation_denied|interaction_mode_escalation_denied)
            die "refused by T3 ($code): $msg — t3ctl's MCP credential is capped below this thread's mode (T3CTL_MCP_ACCESS=$MCP_ACCESS; a credential keeps the ceiling it was minted with until it is rotated)";;
          capability_denied) die "refused by T3 ($code): $msg — the MCP credential (access $MCP_ACCESS) does not grant this";;
-         thread_not_found) die "no such thread: $msg (t3ctl list)";;
-         *) die "T3 refused $1 ($code): $msg";;
+         thread_not_found|not_found) err not_found 3 "no such thread: $msg (t3ctl list)";;
+         *) if [[ $msg == *"background agents or commands"* ]]; then busy_fail "$1" "$msg"; fi
+            die "T3 refused $1 ($code): $msg";;
        esac;;
     3) case $MCP_ERR in
          *"HTTP 401"*|*"HTTP 403"*)
-           if [ "$TOKEN_MODE" = self ]; then die "${MCP_ERR#t3-mcp: } — MCP credential expired or revoked; run: t3ctl token renew"
-           else die "${MCP_ERR#t3-mcp: } — MCP credential expired or revoked; run: systemctl start t3-token-renew"; fi;;
-         *) die "cannot reach t3's MCP endpoint: ${MCP_ERR#t3-mcp: } — is the t3 server up? (a full disk presents exactly like this: check df -h)";;
+           if [ "$TOKEN_MODE" = self ]; then err auth 8 "${MCP_ERR#t3-mcp: } — MCP credential expired or revoked; run: t3ctl token renew"
+           else err auth 8 "${MCP_ERR#t3-mcp: } — MCP credential expired or revoked; run: systemctl start t3-token-renew"; fi;;
+         *) err unreachable 7 "cannot reach t3's MCP endpoint: ${MCP_ERR#t3-mcp: } — is the t3 server up? (a full disk presents exactly like this: check df -h)";;
        esac;;
     4) die "MCP protocol error during $1: ${MCP_ERR#t3-mcp: } (if this started after a T3_VERSION bump, run t3ctl contract-check)";;
     *) die "t3-mcp $1 failed: $(head -c 600 <<<"$MCP_ERR")";;
@@ -348,6 +408,17 @@ mcp_fail() { # $1 = what was attempted; reads MCP_RC/MCP_ERR → a clear t3ctl: 
 }
 
 mcp() { mcp_raw "$@" || mcp_fail "$1 ${2:-}"; printf '%s' "$MCP_OUT"; }
+
+# T3 refuses a model/setting change while the session still runs background
+# agents or commands (it would end them). Say what is running, not just that.
+busy_fail() { # $1 what was attempted, $2 T3's message; exits 9
+  local what="" st
+  if [ -n "${TID:-}" ] && st=$(T3CTL_URL="$BASE" T3CTL_MCP_BEARER="$(mcp_token 2>/dev/null)" T3CTL_DB="$DB" "$T3MCP" status "$TID" 2>/dev/null); then
+    what=$(jq -r '[.background[]? | "\(.description // .taskId) (\(.kind)\(if .runningSeconds then ", " + ((.runningSeconds / 60 | floor | tostring) + "m") else "" end))"]
+                  + [if .current then "\(.current.type): \((.current.text // "") | split("\n")[0][:80])" else empty end] | join("; ")' <<<"$st" 2>/dev/null)
+  fi
+  err busy 9 "T3 refused $1: thread ${TID:-?} is still running background work that the change would end${what:+: $what}. Wait for it to finish (t3ctl status ${TID:-<thread>} shows it), stop it, or send without changing the model. (T3: $2)"
+}
 
 # V2 run status (an MCP send receipt) → the turn states t3ctl has always reported.
 turn_of() {
@@ -424,7 +495,7 @@ ledger_reserve() { # $1 kind, $2 target, $3 dispatch id, $4 credential fingerpri
 
 ledger_mark() { # $1 dispatch id, $2 attempted|accepted, [$3 previous turn at this send] (failures only warn: the entry stays protective)
   ( umask 077
-    exec 7>>"$LEDGER.lock" && flock -w 30 7 || exit 1
+    exec 7>>"$LEDGER.lock" && flock -w 30 7 || exit $?
     jq -c --arg d "$1" --arg st "$2" --arg p "${3:-}" \
       'if .dispatchId == $d then .state = $st | (if $p == "" then . else .previousTurnId = $p end) else . end' "$LEDGER" > "$LEDGER.tmp" && mv "$LEDGER.tmp" "$LEDGER"
   ) 2>/dev/null || echo "t3ctl: warning: could not mark dispatch $1 $2 in $LEDGER" >&2
@@ -444,8 +515,8 @@ begin_dispatch() { # $1 kind, $2 target, $3 dispatch id, [$4 previous turn] → 
   # Pins the credential the ledger was checked against for every MCP call of
   # this dispatch: no re-mint or retry under another credential mid-dispatch.
   local tok state
-  tok=$(mcp_token) || exit 1
-  state=$(ledger_reserve "$1" "$2" "$3" "$(fingerprint "$tok")" "${4:-}") || exit 1
+  tok=$(mcp_token) || exit $?
+  state=$(ledger_reserve "$1" "$2" "$3" "$(fingerprint "$tok")" "${4:-}") || exit $?
   MCP_PINNED=$tok
   REPLAY=""; [ "$state" != replay ] || REPLAY=1
   ATTEMPTED=""; [ "$state" != attempted ] || ATTEMPTED=1
@@ -457,7 +528,7 @@ load_projects() { # → PROJECTS (json array, deleted ones dropped)
   [ -n "${PROJECTS:-}" ] && return 0
   local cursor=0 page all='[]'
   while [ "$cursor" != null ]; do
-    page=$(mcp call t3_project_list "{\"limit\":100,\"cursor\":$cursor}") || exit 1
+    page=$(mcp call t3_project_list "{\"limit\":100,\"cursor\":$cursor}") || exit $?
     all=$(jq -c --argjson a "$all" '$a + [.projects[] | select(.deletedAt == null)]' <<<"$page")
     cursor=$(jq -r '.nextCursor // "null"' <<<"$page")
   done
@@ -465,17 +536,23 @@ load_projects() { # → PROJECTS (json array, deleted ones dropped)
 }
 
 resolve_thread() { # $1: id or unique prefix → THREAD (normalised json), TID
-  local q=$1 m n code
+  local q=$1 code id
   if mcp_raw thread "$q"; then THREAD=$MCP_OUT; TID=$(jq -r .id <<<"$THREAD"); return 0; fi
   code=$(jq -r '.code // empty' <<<"$MCP_ERR" 2>/dev/null)
   { [ "$MCP_RC" = 2 ] && [ "$code" = thread_not_found ]; } || mcp_fail "read $q"
-  # Not a full id: a unique prefix among unarchived threads (one listing).
-  m=$(mcp threads --all-projects) || exit 1
-  m=$(jq -c --arg q "$q" '[.[] | select(.id | startswith($q))]' <<<"$m")
-  n=$(jq length <<<"$m")
-  [ "$n" -eq 0 ] && die "no thread matches '$q' (t3ctl list)"
-  [ "$n" -gt 1 ] && { jq -r '.[] | "\(.id)  \(.title)"' <<<"$m" >&2; die "'$q' matches $n threads"; }
-  mcp_raw thread "$(jq -r '.[0].id' <<<"$m")" || mcp_fail "read $q"
+  # Not a full id: a unique prefix among unarchived threads; `mcp:launch:` may be
+  # left out. t3-mcp resolve reads T3's SQLite index (T3CTL_DB) when it can, else lists.
+  if ! mcp_raw resolve "$q"; then
+    code=$(jq -r '.code // empty' <<<"$MCP_ERR" 2>/dev/null)
+    case $code in
+      not_found) err not_found 3 "no thread matches '$q' (t3ctl list)";;
+      ambiguous) [ "$JSON_ERRORS" = 1 ] || jq -r '.candidates[]? | "\(.id)  \(.title)"' <<<"$MCP_ERR" >&2
+                 err ambiguous 4 "$(jq -r '.message' <<<"$MCP_ERR")";;
+      *) mcp_fail "resolve $q";;
+    esac
+  fi
+  id=$(jq -r '.threadId' <<<"$MCP_OUT")
+  mcp_raw thread "$id" || mcp_fail "read $q"
   THREAD=$MCP_OUT; TID=$(jq -r .id <<<"$THREAD")
 }
 
@@ -488,8 +565,8 @@ resolve_project() { # $1: id/prefix/title/basename → sets PROJECT, PID
     | [.[] | select(.id | startswith($q))] as $c
     | if ($a|length) > 0 then $a elif ($b|length) > 0 then $b else $c end' <<<"$PROJECTS")
   n=$(jq length <<<"$m")
-  [ "$n" -eq 0 ] && die "no project matches '$q' (t3ctl projects)"
-  [ "$n" -gt 1 ] && { jq -r '.[] | "\(.id)  \(.title)"' <<<"$m" >&2; die "'$q' matches $n projects"; }
+  [ "$n" -eq 0 ] && err not_found 3 "no project matches '$q' (t3ctl projects)"
+  [ "$n" -gt 1 ] && { jq -r '.[] | "\(.id)  \(.title)"' <<<"$m" >&2; err ambiguous 4 "'$q' matches $n projects"; }
   PROJECT=$(jq -c '.[0]' <<<"$m")
   PID=$(jq -r '.id' <<<"$PROJECT")
 }
@@ -503,9 +580,9 @@ resolve_model() { # $1: model name / instanceId / "instance:model" → selection
   # recent wins, options like reasoning effort come along) — no hardcoded
   # model catalog to go stale when t3 or the providers move.
   local q=$1 m tid
-  m=$(mcp threads --all-projects --model "$q") || exit 1
+  m=$(mcp threads --all-projects --model "$q") || exit $?
   tid=$(jq -r '.[0].id // empty' <<<"$m")
-  if [ -n "$tid" ]; then thread_selection "$tid" || exit 1; return; fi
+  if [ -n "$tid" ]; then thread_selection "$tid" || exit $?; return; fi
   # Literal instanceId:model — the only way to pick a model on a server no
   # thread has used yet (fresh deployment). No options come along.
   case $q in
@@ -528,7 +605,7 @@ cmd_projects() {
 }
 
 cmd_models() {
-  local rows; rows=$(mcp threads --all-projects) || exit 1
+  local rows; rows=$(mcp threads --all-projects) || exit $?
   load_projects
   jq -c --argjson def "$(jq -c '.[0].defaultModelSelection // null' <<<"$PROJECTS")" '
     [.[] | select(.modelSelection.instanceId != null) | {sel: .modelSelection, at: .updatedAt}]
@@ -544,16 +621,41 @@ cmd_list() {
   # Default = the app's inbox (unsettled, non-archived): a bare `list` on a
   # long-lived box otherwise returns every thread ever (870 rows). --unarchived
   # is the pre-v0.5 default (settled + unsettled, archived excluded).
-  local filter=unsettled rows
-  case ${1:-} in --all) filter=all;; --active) filter=active;; --unsettled|"") filter=unsettled;; --unarchived) filter=unarchived;; *) die "unknown flag $1 (list takes --unsettled|--unarchived|--active|--all)";; esac
-  [ $# -le 1 ] || die "list takes a single flag"
+  local filter="" rows tag=false project="" since="" stale="" scope=(--all-projects) narrow=() PID="" PROJECT=""
+  while [ $# -gt 0 ]; do case $1 in
+    --all|--active|--unsettled|--unarchived)
+      [ -z "$filter" ] || die "list takes one of --unsettled|--unarchived|--active|--all"
+      filter=${1#--}; shift;;
+    --tag) tag=true; shift;;
+    --project) [ -n "${2:-}" ] || die "--project requires a project"; project=$2; shift 2;;
+    --since) [ -n "${2:-}" ] || die "--since requires a duration (2d) or an ISO date"; since=$2; shift 2;;
+    --stale) [ -n "${2:-}" ] || die "--stale requires a duration (30m)"; stale=$2; shift 2;;
+    *) die "unknown flag $1 (list takes --unsettled|--unarchived|--active|--all, --tag, --project P, --since D, --stale D)";;
+  esac; done
+  [ -n "$filter" ] || filter=unsettled
+  if [ -n "$project" ]; then resolve_project "$project"; scope=(--project "$PID"); fi
+  [ "$tag" = false ] || narrow+=(--title-prefix "$TAG")
+  if [ -n "$stale" ]; then
+    # Stuck sessions: the active threads with no activity for that long, as status lines.
+    case $filter in active|unsettled) ;; *) die "--stale lists active threads; combine it with --active (or nothing)";; esac
+    [ -z "$since" ] || die "--stale and --since do not combine"
+    rows=$(mcp stale --stale "$stale" ${narrow[@]+"${narrow[@]}"} ${project:+--project "$PID"}) || exit $?
+    status_lines "$rows"
+    return
+  fi
+  [ -z "$since" ] || narrow+=(--since "$since")
   # "settled" is server-authoritative: T3 resets it on any real activity, so
   # settled IS the app's settled shelf and everything else is its inbox.
   case $filter in
-    all) legacy_list_all; return;;   # MCP's t3_thread_list has no archived threads
-    unsettled) rows=$(mcp threads --all-projects --settled false --enrich) || exit 1;;
-    unarchived) rows=$(mcp threads --all-projects --enrich) || exit 1;;
-    active) rows=$(mcp threads --all-projects --attention) || exit 1;;
+    all) rows=$(legacy_list_all) || exit $?   # MCP's t3_thread_list has no archived threads
+         local cut=""; [ -z "$since" ] || cut=$("$T3MCP" since "$since" | jq -r .since) || die "--since takes a duration (30m, 2d) or an ISO date/time"
+         jq -c --arg tag "$( [ "$tag" = true ] && printf '%s' "$TAG")" --arg cut "$cut" --arg pid "${PID:-}" '
+           select(($tag == "" or (.title | startswith($tag))) and ($cut == "" or (.updatedAt // "") >= $cut)
+                  and ($pid == "" or .projectId == $pid))' <<<"$rows"
+         return;;
+    unsettled) rows=$(mcp threads "${scope[@]}" --settled false --enrich ${narrow[@]+"${narrow[@]}"}) || exit $?;;
+    unarchived) rows=$(mcp threads "${scope[@]}" --enrich ${narrow[@]+"${narrow[@]}"}) || exit $?;;
+    active) rows=$(mcp threads "${scope[@]}" --attention ${narrow[@]+"${narrow[@]}"}) || exit $?;;
   esac
   load_projects
   jq -c --arg f "$filter" --argjson ps "$PROJECTS" '
@@ -569,6 +671,8 @@ cmd_list() {
           pendingApprovals: .hasPendingApprovals,
           pendingUserInput: .hasPendingUserInput,
           lastError: (.session.lastError // null),
+          backgroundTasks: (.pendingBackgroundTasks // 0),
+          watchingPullRequest: (.watchingPullRequest // false),
           updatedAt}
        | select($f != "active" or .turn == "running" or .pendingApprovals
                 or .pendingUserInput or .session == "starting" or .session == "running")
@@ -648,7 +752,7 @@ send_message() { # $1 thread id, $2 text, $3 dispatch id → MCP send receipt
 # counting it let one PR watch hold a coding slot for days. It counts again once it runs.
 slot_counts() {
   local rows
-  rows=$(mcp threads --all-projects --statuses "$ACTIVE_STATUSES" --title-contains "$TAG") || return 1
+  rows=$(mcp threads --all-projects --statuses "$ACTIVE_STATUSES" --title-contains "$TAG") || return $?
   jq -c --arg tag "$TAG" --argjson limit "$MAX_RUNNING" '
     [.[] | select(.title | startswith($tag))] as $ours
     | ($ours | map(select(.session.status == "waiting" and (.watchingPullRequest == true)
@@ -658,9 +762,72 @@ slot_counts() {
        parkedOnPullRequestWatch: ($parked | length)}' <<<"$rows"
 }
 
+cmd_status() {
+  local stale="" qs=() out rc
+  while [ $# -gt 0 ]; do case $1 in
+    --stale) [ -n "${2:-}" ] || die "--stale requires a duration (30m)"; stale=$2; shift 2;;
+    -*) die "unknown flag $1";;
+    *) qs+=("$1"); shift;;
+  esac; done
+  [ ${#qs[@]} -gt 0 ] || die "usage: t3ctl status <thread>... [--stale 30m]"
+  # Every thread gets a line on stdout, even when nothing could be read at all.
+  if ! ( mcp_token >/dev/null 2>&1 ); then
+    out=$(printf '%s\n' "${qs[@]}" | jq -Rc --arg f "$MCP_TOKEN_FILE" \
+      '{query: ., threadId: null, error: {code: "auth", exit: 8, message: ("cannot read the MCP credential " + $f)}}')
+    status_lines "$out"
+  fi
+  out=$(mcp status ${stale:+--stale "$stale"} "${qs[@]}") || exit $?
+  # A revoked credential reads as an auth error on every line (t3-mcp keeps going per
+  # thread); in self mode rotate it once and read again, as every other command does.
+  if [ "$TOKEN_MODE" = self ] && jq -se 'length > 0 and all(.error.code == "auth")' >/dev/null <<<"$out"; then
+    local again
+    if mint_token mcp "$(mcp_token)" 2>/dev/null && again=$(mcp status ${stale:+--stale "$stale"} "${qs[@]}"); then
+      out=$again
+    fi   # a failed re-mint keeps the auth rows: every thread still gets its line (exit 8)
+  fi
+  status_lines "$out"
+}
+
+cmd_set_model() {
+  # t3ctl set-model <thread> [<instanceId> <model> [opt=value ...]] — the shape of
+  # Cactus's t3-setmodel wrapper. Options become modelSelection.options [{id,value}];
+  # true/false become booleans (T3 stores boolean options as booleans).
+  [ $# -ge 1 ] && [ $# -ne 2 ] || die "usage: t3ctl set-model <thread> [<instanceId> <model> [opt=value ...]]"
+  resolve_thread "$1"
+  if [ $# -eq 1 ]; then thread_selection "$TID" || exit $?; return; fi
+  local inst=$2 mod=$3 opts='[]' kv sel
+  shift 3
+  for kv in "$@"; do
+    case $kv in *=*) ;; *) die "option '$kv' must be id=value";; esac
+    opts=$(jq -c --arg k "${kv%%=*}" --arg v "${kv#*=}" '. + [{id:$k, value:(if $v == "true" then true elif $v == "false" then false else $v end)}]' <<<"$opts")
+  done
+  sel=$(jq -cn --arg i "$inst" --arg m "$mod" --argjson o "$opts" '{instanceId:$i, model:$m} + (if ($o|length) > 0 then {options:$o} else {} end)')
+  mcp_raw call t3_thread_configure "$(jq -cn --arg t "$TID" --argjson m "$sel" '{threadId:$t, modelSelection:$m}')" \
+    || mcp_fail t3_thread_configure
+  thread_selection "$TID" || exit $?
+}
+
 cmd_slots() {
   [ $# -eq 0 ] || die "slots takes no arguments"
-  slot_counts || exit 1
+  slot_counts || exit $?
+}
+
+# status_lines OUTPUT — print status/stale lines; exit with the first failed line's code
+# (3 not found, 4 ambiguous, 7 unreachable, 8 auth), naming each failure on stderr
+# (as one JSON error line with --json-errors). An empty output prints nothing.
+status_lines() {
+  local out=$1 rc first
+  [ -n "$out" ] || return 0
+  printf '%s\n' "$out"
+  rc=$(jq -s '[.[] | .error.exit // empty] | first // 0' <<<"$out")
+  [ "$rc" = 0 ] && return 0
+  if [ "$JSON_ERRORS" = 1 ]; then
+    first=$(jq -c -s '[.[] | select(.error)][0] | {error: (.error + {query})}' <<<"$out")
+    printf '%s\n' "$first" >&2
+  else
+    jq -r 'select(.error) | "t3ctl: \(.query): \(.error.message)"' <<<"$out" >&2
+  fi
+  exit "$rc"
 }
 
 cmd_new() {
@@ -696,22 +863,23 @@ cmd_new() {
   # An accepted replay of a dispatch that already passed the cap returns that same work.
   if [ -z "$REPLAY" ]; then
     local running
-    running=$(slot_counts) || exit 1
+    running=$(slot_counts) || exit $?
     running=$(jq '.running' <<<"$running")
+    # Kosmi matches this sentence: keep it byte-identical (exit code 5 = cap_full).
     [ "$running" -ge "$MAX_RUNNING" ] && \
-      die "$running $TAG turns already running (limit $MAX_RUNNING) — finish or interrupt one first, or raise T3CTL_MAX_RUNNING"
+      err cap_full 5 "$running $TAG turns already running (limit $MAX_RUNNING) — finish or interrupt one first, or raise T3CTL_MAX_RUNNING"
   fi
 
   # model: --model wins, else project default, else the most recent thread's
   local msel last
   if [ -n "$model" ]; then
-    msel=$(resolve_model "$model") || exit 1
+    msel=$(resolve_model "$model") || exit $?
   else
     msel=$(jq -c '.defaultModelSelection // empty' <<<"$PROJECT")
     if [ -z "$msel" ]; then
-      last=$(mcp threads --project "$PID" --limit 1) || exit 1
+      last=$(mcp threads --project "$PID" --limit 1) || exit $?
       last=$(jq -r '.[0].id // empty' <<<"$last")
-      [ -z "$last" ] || msel=$(thread_selection "$last") || exit 1
+      [ -z "$last" ] || msel=$(thread_selection "$last") || exit $?
     fi
     [ -n "$msel" ] || die "project has no defaultModelSelection and no prior thread to copy one from"
   fi
@@ -726,7 +894,7 @@ cmd_new() {
                     --arg imode "$imode" --arg rid "$dispatch_id" '
     {projectId:$pid, title:$title, modelSelection:$msel, runtimeMode:$mode,
      interactionMode:$imode, workspaceStrategy:{type:"root"}, clientRequestId:$rid}' \
-    | mcp call t3_thread_launch - --retry) || exit 1
+    | mcp call t3_thread_launch - --retry) || exit $?
   tid=$(jq -r '.threadId // empty' <<<"$launched")
   [ -n "$tid" ] || die "t3_thread_launch returned no threadId"
 
@@ -746,7 +914,7 @@ Run it as a plain command exactly in that form (double-quoted summary, no other 
   fi
   local sent state
   [ -n "$REPLAY$ATTEMPTED" ] || ledger_mark "$dispatch_id" attempted
-  sent=$(send_message "$tid" "$prompt" "$dispatch_id") || exit 1
+  sent=$(send_message "$tid" "$prompt" "$dispatch_id") || exit $?
   ledger_accept "$dispatch_id"
   state=$(turn_of "$(jq -r 'if .runId == null then "" else .status end' <<<"$sent")")
   jq -cn --arg id "$tid" --arg title "$title" --arg mode "$mode" --arg state "$state" --argjson sent "$sent" \
@@ -796,8 +964,8 @@ cmd_say() {
   [ -n "$mode" ] || mode=$cur_mode
   [ -n "$imode" ] || imode=$cur_imode
   check_ceiling "$mode"   # before anything changes: MCP would refuse the message after the mode was set
-  [ -z "$model" ] || msel=$(resolve_model "$model") || exit 1
-  [ -z "$msel" ] || cur_sel=$(thread_selection "$TID") || exit 1   # read before anything changes
+  [ -z "$model" ] || msel=$(resolve_model "$model") || exit $?
+  [ -z "$msel" ] || cur_sel=$(thread_selection "$TID") || exit $?   # read before anything changes
   local old; old=$(jq -r '.latestTurn.turnId // "none"' <<<"$THREAD")
   [ -n "$dispatch_id" ] || dispatch_id=$(uuid)
   begin_dispatch say "$TID" "$dispatch_id" "$old"
@@ -809,7 +977,7 @@ cmd_say() {
   # what moved the thread past --expect-turn.
   if [ -n "$expect_turn" ] && [ -z "$REPLAY" ]; then
     local cur_turn; cur_turn=$(jq -r '.latestTurn.turnId // "none"' <<<"$THREAD")
-    [ "$cur_turn" = "$expect_turn" ] || die "refused: thread $TID has moved past turn $expect_turn (latest is now $cur_turn) — someone else already sent a turn; read it (t3ctl last $TID) before deciding whether to send anything"
+    [ "$cur_turn" = "$expect_turn" ] || err moved_past_turn 6 "refused: thread $TID has moved past turn $expect_turn (latest is now $cur_turn) — someone else already sent a turn; read it (t3ctl last $TID) before deciding whether to send anything"
   fi
   # The model is set over MCP while the modes are still the thread's own (MCP
   # checks the thread's modes against the credential's ceiling); mode changes
@@ -884,7 +1052,7 @@ cmd_answer() {
   mcp_raw call t3_pending_request "$(jq -cn --arg t "$TID" --arg r "$request" '{action:"read", threadId:$t, requestId:$r}')" \
     || die "request is not pending on this thread"
   jq -c --arg t "$TID" --arg r "$request" '{action:"respond", threadId:$t, requestId:$r, answers:.}' <<<"$answers" \
-    | mcp call t3_pending_request - || exit 1
+    | mcp call t3_pending_request - || exit $?
   echo
 }
 
@@ -898,10 +1066,10 @@ cmd_show() {
   [ -n "$thread" ] || die "usage: t3ctl show <thread> [-n turns]"
   resolve_thread "$thread"
   local d legacy ui ap
-  d=$(mcp messages "$TID" --runs "$turns" --cap "$TEXT_CAP" --with-error) || exit 1
+  d=$(mcp messages "$TID" --runs "$turns" --cap "$TEXT_CAP" --with-error) || exit $?
   # The exact command behind an approval needs item correlation MCP lacks,
   # and MCP's pending questions carry no responseMode: both from the legacy detail.
-  legacy=$(legacy_thread_detail "$TID") || exit 1
+  legacy=$(legacy_thread_detail "$TID") || exit $?
   ap=$(jq -c '.thread.approvals' <<<"$legacy"); ui=$(jq -c '.thread.userInputs' <<<"$legacy")
   jq --argjson cap "$TEXT_CAP" --argjson ui "$ui" --argjson ap "$ap" '
     .thread as $t | {id: $t.id, title: $t.title, mode: $t.runtimeMode, interaction: $t.interactionMode,
@@ -925,11 +1093,21 @@ cmd_last() {
   esac; done
   [ -n "$thread" ] || die "usage: t3ctl last <thread> [--json]"
   resolve_thread "$thread"
-  local out; out=$(mcp messages "$TID" --runs 4) || exit 1
-  out=$(jq -c '{threadId: .thread.id, turnId: (.thread.latestTurn.turnId // null), turn: (.thread.latestTurn.state // "none"),
-       text: ([.messages[] | select(.role == "assistant")] | last | .text // null)}' <<<"$out")
+  local out; out=$(mcp messages "$TID" --runs 4) || exit $?
+  out=$(jq -c '([.messages[] | select(.role == "assistant")] | last) as $a
+    | {threadId: .thread.id, turnId: (.thread.latestTurn.turnId // null), turn: (.thread.latestTurn.state // "none"),
+       text: ($a.text // null), textTurnId: ($a.runId // null)}' <<<"$out")
   if [ "$json" = true ]; then printf '%s\n' "$out"; return; fi
-  jq -e '.text != null' >/dev/null <<<"$out" || die "thread $TID has no assistant reply in its recent turns"
+  # The latest turn is still running and has not replied: the text is an earlier turn's. Say so (stderr).
+  if jq -e '.turn == "running" and .text != null and .textTurnId != .turnId' >/dev/null <<<"$out"; then
+    echo "t3ctl: note: turn $(jq -r .turnId <<<"$out") is still running with no reply yet; this is the previous turn's reply" >&2
+  fi
+  if ! jq -e '.text != null' >/dev/null <<<"$out"; then
+    # A turn that is still running has no reply yet: say so (and its state), it is not "no reply".
+    [ "$(jq -r .turn <<<"$out")" = running ] && \
+      err no_reply_yet 1 "thread $TID's current turn $(jq -r '.turnId // "?"' <<<"$out") is still running and has no assistant reply yet (t3ctl status $TID shows what it is doing)"
+    die "thread $TID has no assistant reply in its recent turns"
+  fi
   jq -j '.text' <<<"$out"; echo
 }
 
@@ -943,7 +1121,7 @@ cmd_search() {
   esac; done
   [ ${#q} -ge 2 ] || die "usage: t3ctl search \"<text>\" (min 2 chars)"
   [ ${#q} -le 200 ] || die "search text is limited to 200 chars"
-  rows=$(mcp search "$q" --limit "$(( limit > 50 ? 50 : (limit < 1 ? 1 : limit) ))") || exit 1
+  rows=$(mcp search "$q" --limit "$(( limit > 50 ? 50 : (limit < 1 ? 1 : limit) ))") || exit $?
   load_projects
   jq -c --argjson ps "$PROJECTS" --argjson limit "$limit" '
     ($ps | map({(.id): .title}) | add // {}) as $pt
@@ -975,18 +1153,18 @@ cmd_watch() {
     latest=$(jq -r '.latestTurn.turnId // "none"' <<<"$t")
     if [ -n "$message_id" ]; then
       # the run this message started (T3's user-message item records its run)
-      expected_turn=$(mcp run-of-message "$TID" "$message_id") || exit 1
+      expected_turn=$(mcp run-of-message "$TID" "$message_id") || exit $?
       expected_turn=$(jq -r '.runId // "none"' <<<"$expected_turn")
       if [ "$expected_turn" = none ]; then
         [ $SECONDS -ge $deadline ] && { reason=not-visible; break; }
-        sleep "$interval"; t=$(mcp thread "$TID") || exit 1
+        sleep "$interval"; t=$(mcp thread "$TID") || exit $?
         continue
       fi
       [ "$latest" = "$expected_turn" ] || { reason=superseded; break; }
     fi
     if [ -n "$after_turn" ] && [ "$latest" = "$after_turn" ]; then
       [ $SECONDS -ge $deadline ] && { reason=not-visible; break; }
-      sleep "$interval"; t=$(mcp thread "$TID") || exit 1
+      sleep "$interval"; t=$(mcp thread "$TID") || exit $?
       continue
     fi
     if jq -e '.hasPendingApprovals' >/dev/null <<<"$t"; then reason=pending-approval; break; fi
@@ -1005,19 +1183,19 @@ cmd_watch() {
       # for a pending approval or question, so wait in slices and look again.
       slice=$((deadline - SECONDS)); [ $slice -gt "$WATCH_SLICE" ] && slice=$WATCH_SLICE; [ $slice -lt 1 ] && slice=1
       mcp call t3_thread_wait "$(jq -cn --arg t "$TID" --arg r "$latest" --argjson ms $((slice * 1000)) '{threadId:$t, runId:$r, timeoutMs:$ms}')" \
-        --timeout $((slice + 30)) >/dev/null || exit 1
+        --timeout $((slice + 30)) >/dev/null || exit $?
     else
       sleep "$interval"
     fi
-    t=$(mcp thread "$TID") || exit 1
+    t=$(mcp thread "$TID") || exit $?
   done
   local d legacy ui='[]' ap='[]'
-  d=$(mcp messages "$TID" --runs 1 --cap "$TEXT_CAP" --with-error) || exit 1
+  d=$(mcp messages "$TID" --runs 1 --cap "$TEXT_CAP" --with-error) || exit $?
   if [ "$reason" != not-visible ] && [ "$(jq -r '.latestTurn.turnId' <<<"$t")" != "$(jq -r '.thread.latestTurn.turnId' <<<"$d")" ]; then reason=superseded; fi
   # Pending requests in full (approval commands, question responseMode) only
   # exist on the legacy detail; read it only when something is pending.
   if jq -e '.thread.hasPendingUserInput or .thread.hasPendingApprovals' >/dev/null <<<"$d"; then
-    legacy=$(legacy_thread_detail "$TID") || exit 1
+    legacy=$(legacy_thread_detail "$TID") || exit $?
     case $reason in not-visible|superseded) ;; *) ui=$(jq -c '.thread.userInputs' <<<"$legacy");; esac
     case $reason in pending-approval|pending-user-input)
       ap=$(jq -c '[.thread.approvals[] | select(.payload.status == "pending")]' <<<"$legacy");; esac
@@ -1065,13 +1243,13 @@ simple_thread_cmd() { # $1: interrupt|stop|rm|settle|unsettle, then thread + fla
   local run; run=$(jq -r '.activeRunId // empty' <<<"$THREAD")
   case $name in
     settle|unsettle)
-      mcp call t3_thread_organize "$(jq -cn --arg t "$TID" --arg a "$name" '{threadId:$t, action:$a}')" >/dev/null || exit 1;;
+      mcp call t3_thread_organize "$(jq -cn --arg t "$TID" --arg a "$name" '{threadId:$t, action:$a}')" >/dev/null || exit $?;;
     interrupt)
       [ -n "$run" ] || die "thread has no active run to interrupt"
-      out=$(mcp call t3_thread_interrupt "$(jq -cn --arg t "$TID" --arg r "$run" '{threadId:$t, runId:$r}')") || exit 1
+      out=$(mcp call t3_thread_interrupt "$(jq -cn --arg t "$TID" --arg r "$run" '{threadId:$t, runId:$r}')") || exit $?
       [ "$(jq -r .status <<<"$out")" != no_active_run ] || die "thread has no active run to interrupt";;
-    stop) legacy_stop "$TID" "$run" || exit 1;;
-    rm) legacy_rm "$TID" || exit 1;;
+    stop) legacy_stop "$TID" "$run" || exit $?;;
+    rm) legacy_rm "$TID" || exit $?;;
   esac
   jq -cn --arg id "$TID" --arg op "$name" '{threadId:$id, op:$op, done:true}'
 }
@@ -1082,9 +1260,9 @@ cmd_token() {
       local code="" mvalid=false
       if [ -s "$TOKEN_FILE" ]; then
         code=$(curl -s -m 15 -o /dev/null -w '%{http_code}' \
-          -H @<(auth_hdr "$(tr -d ' \t\n' < "$TOKEN_FILE")") -H "$PROTO_HDR" "$BASE/api/orchestration/shell" || echo 000)
+          -H @<(auth_hdr "$(tr -d '[:space:]' < "$TOKEN_FILE")") -H "$PROTO_HDR" "$BASE/api/orchestration/shell" || echo 000)
       fi
-      [ -s "$MCP_TOKEN_FILE" ] && probe_token mcp "$(tr -d ' \t\n' < "$MCP_TOKEN_FILE")" && mvalid=true
+      [ -s "$MCP_TOKEN_FILE" ] && probe_token mcp "$(tr -d '[:space:]' < "$MCP_TOKEN_FILE")" && mvalid=true
       jq -cn --arg f "$TOKEN_FILE" --arg sid "$(cat "$SESSION_FILE" 2>/dev/null)" --arg code "$code" --arg mode "$TOKEN_MODE" \
              --arg mf "$MCP_TOKEN_FILE" --arg msid "$(cat "$MCP_SESSION_FILE" 2>/dev/null)" --argjson mvalid "$mvalid" --arg access "$MCP_ACCESS" '
         {tokenFile:$f, sessionId:$sid,
@@ -1092,8 +1270,8 @@ cmd_token() {
          mcp:{tokenFile:$mf, sessionId:$msid, valid:$mvalid, access:$access}}';;
     renew)
       [ "$TOKEN_MODE" = self ] || die "T3CTL_TOKEN_MODE=$TOKEN_MODE: this box rotates the tokens with t3-token-renew (systemctl start t3-token-renew)"
-      mint_token rpc "$(tr -d ' \t\n' < "$TOKEN_FILE" 2>/dev/null)" || exit 1
-      mint_token mcp "$(tr -d ' \t\n' < "$MCP_TOKEN_FILE" 2>/dev/null)" || exit 1
+      mint_token rpc "$(tr -d '[:space:]' < "$TOKEN_FILE" 2>/dev/null)" || exit $?
+      mint_token mcp "$(tr -d '[:space:]' < "$MCP_TOKEN_FILE" 2>/dev/null)" || exit $?
       jq -cn --arg f "$TOKEN_FILE" --arg sid "$(cat "$SESSION_FILE" 2>/dev/null)" \
              --arg mf "$MCP_TOKEN_FILE" --arg msid "$(cat "$MCP_SESSION_FILE" 2>/dev/null)" \
         '{tokenFile:$f, sessionId:$sid, renewed:true, mcp:{tokenFile:$mf, sessionId:$msid, renewed:true}}';;
@@ -1112,14 +1290,14 @@ cmd_contract_check() {
     1) die "T3's MCP endpoint lacks tools t3ctl calls: $(jq -r '.missing | join(", ")' <<<"$MCP_OUT") (server $(jq -r '.serverInfo.version // "?"' <<<"$MCP_OUT")) — see docs/COMPAT.md";;
     *) mcp_fail "MCP initialize/tools/list";;
   esac
-  tl=$(mcp call t3_thread_list '{"allProjects":true,"limit":1}') || exit 1
+  tl=$(mcp call t3_thread_list '{"allProjects":true,"limit":1}') || exit $?
   jq -e '(.threads | type == "array") and has("nextCursor") and has("total")' >/dev/null <<<"$tl" || die "t3_thread_list result shape changed"
   tid=$(jq -r '.threads[0].threadId // empty' <<<"$tl")
   if [ -n "$tid" ]; then
     jq -e '.threads[0] | has("latestRunId") and has("status") and has("runtimeMode") and has("interactionMode")
              and has("settled") and has("snoozedUntil") and has("updatedAt") and has("providerInstanceId") and has("model")' >/dev/null <<<"$tl" \
       || die "t3_thread_list thread fields changed (latestRunId/status/runtimeMode/settled/…)"
-    rd=$(mcp call t3_thread_read "$(jq -cn --arg t "$tid" '{threadId:$t, limit:2, maxCharsPerItem:1}')") || exit 1
+    rd=$(mcp call t3_thread_read "$(jq -cn --arg t "$tid" '{threadId:$t, limit:2, maxCharsPerItem:1}')") || exit $?
     jq -e '(.thread | has("latestRunId") and has("activeRunId") and has("pendingRequestCount") and has("itemCount") and has("archived"))
            and (.recentRuns | type == "array") and (.items | type == "array") and has("nextPosition") and has("hasMore")
            and ((.items[0] // {runId:null, type:"", messageId:null, textTruncated:false, updatedAt:""}) | has("runId") and has("type") and has("textTruncated"))' >/dev/null <<<"$rd" \
@@ -1131,7 +1309,7 @@ cmd_contract_check() {
   jq -e '(.registration_endpoint | test("/oauth/mcp/register$")) and (.token_endpoint | test("/oauth/mcp/token$"))
          and (.grant_types_supported | index("authorization_code")) and (.code_challenge_methods_supported | index("S256"))' >/dev/null <<<"$meta" \
     || die "MCP OAuth metadata changed (register/token endpoints, authorization_code, S256)"
-  legacy=$(legacy_contract_check) || exit 1
+  legacy=$(legacy_contract_check) || exit $?
   jq -cn --arg base "$BASE" --argjson probe "$probe" --argjson legacy "$legacy" \
     '{ok:true, base:$base} + $legacy
      + {mcp:{server:$probe.serverInfo.version, protocolVersion:$probe.protocolVersion, tools:$probe.tools,
@@ -1210,12 +1388,31 @@ cmd_selftest() {
   return $fail
 }
 
+case ${1:-} in --version|version) echo "t3ctl $T3CTL_VERSION"; exit 0;; esac
+# `t3ctl <command> --help` prints that command's usage: as the first argument after the
+# command, or the last one unless it is a flag's value (`new P x --title --help` keeps its title).
+if [ $# -ge 2 ]; then
+  case ${2} in -h|--help) command_help "$1";; esac
+  if [ $# -ge 3 ]; then
+    case ${!#} in -h|--help)
+      # the flags whose next argument is a value (anything else is a switch)
+      case ${*: -2:1} in
+        --title|--prompt-file|--model|--mode|--dispatch-id|--expect-turn|--message-id|--after-turn|--timeout|\
+        --interval|--limit|--project|--since|--stale|--answers-file|-n|--loop) ;;
+        *) command_help "$1";;
+      esac;;
+    esac
+  fi
+fi
+
 case ${1:---help} in
   projects)   shift; cmd_projects "$@";;
   models)     shift; cmd_models "$@";;
   list)       shift; cmd_list "$@";;
   new)        shift; cmd_new "$@";;
   slots)      shift; cmd_slots "$@";;
+  status)     shift; cmd_status "$@";;
+  set-model)  shift; cmd_set_model "$@";;
   say)        shift; cmd_say "$@";;
   show)       shift; cmd_show "$@";;
   last)       shift; cmd_last "$@";;

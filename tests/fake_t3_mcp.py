@@ -73,9 +73,13 @@ def mcp_tokens(server):
 # ---- views over State -------------------------------------------------------
 
 def _status(t):
-    last = t["runs"][-1] if t["runs"] else None
+    unheld = [r for r in t["runs"] if not r.get("held")]
+    last = unheld[-1] if unheld else (t["runs"][-1] if t["runs"] else None)
     active = next((r for r in reversed(t["runs"]) if r["status"] in ACTIVE), None)
-    return (active or last or {}).get("status", "idle"), last, active
+    status = (active or last or {}).get("status", "idle")
+    if active is None and any(task.get("awaited") for task in t.get("pendingBackgroundTasks") or []):
+        status = "waiting"   # the turn ended, but it still awaits a background command
+    return status, last, active
 
 
 def _items(t):
@@ -105,12 +109,18 @@ def _items(t):
                           "text": f"$ {r.get('command', '')}", "itemId": f"item:cmd:{r['id']}", "updatedAt": None})
             items.append({"type": "approval_request", "runId": r.get("runId"), "messageId": None,
                           "text": "Run a command", "itemId": f"item:{r['id']}", "updatedAt": None})
+    for a in t.get("activity", []):
+        # tool items as T3's activity view shows them (command_execution, dynamic_tool, …)
+        items.append({"type": a["type"], "runId": a.get("runId"), "messageId": None, "text": a.get("text", ""),
+                      "itemId": a.get("itemId") or f"item:act:{len(items)}", "updatedAt": a.get("updatedAt"),
+                      "_status": a.get("status", "completed")})
     _, last, _ = _status(t)
     if t.get("lastError") and last is not None:
         items.append({"type": "error", "runId": last["id"], "messageId": None, "text": t["lastError"],
                       "itemId": f"item:error:{last['id']}", "updatedAt": None, "title": "Provider error"})
     for i, item in enumerate(items):
-        item.update(position=i, status="completed", visibility="local", textTruncated=False, nextTextOffset=None)
+        item.update(position=i, status=item.pop("_status", "completed"), visibility="local", textTruncated=False,
+                    nextTextOffset=None)
     return items
 
 
@@ -143,6 +153,8 @@ def detail(t):
             "pendingRequestCount": sum(1 for r in t["requests"] if r["status"] == "pending"),
             "archived": t["archivedAt"] is not None, "settled": t["settledOverride"] == "settled",
             "snoozed": bool(t.get("snoozedUntil")), "snoozedUntil": t.get("snoozedUntil"),
+            "blockedOnThreadWait": t.get("blockedOnThreadWait", False),
+            "pendingBackgroundTasks": t.get("pendingBackgroundTasks", []),
             "createdAt": t["updatedAt"], "updatedAt": t["updatedAt"]}
 
 
@@ -164,6 +176,7 @@ def call(state, name, args, access, namespace):
     if name in WRITES and access == "read-only":
         raise Fail("capability_denied", "This credential can only read.")
     with state.lock:
+        state.__dict__.setdefault("calls", []).append((name, dict(args)))   # in order: tests check what was listed
         return _call(state, name, args, access, namespace)
 
 
@@ -218,10 +231,14 @@ def _call(state, name, args, access, namespace):
             if len(text) > cap:
                 i["text"], i["textTruncated"], i["nextTextOffset"] = text[:cap], True, base + cap
         runs = [{"runId": r["id"], "ordinal": n + 1, "status": r["status"],
-                 "startedAt": None if r.get("neverStarted") else "2026-09-08T10:00:00.000Z"} for n, r in enumerate(t["runs"])]
+                 "startedAt": None if r.get("neverStarted") else r.get("startedAt", "2026-09-08T10:00:00.000Z"),
+                 "requestedAt": r.get("requestedAt"), "completedAt": r.get("completedAt")} for n, r in enumerate(t["runs"])]
         runs = runs[-args.get("runLimit", 5):]
         more = not args.get("itemId") and len(items) > len(pages)
-        return {"thread": detail(t), "recentRuns": runs,
+        thread = detail(t)
+        if "afterPosition" not in args and not args.get("itemId"):
+            thread["pullRequests"] = t.get("pullRequests", [])   # T3 0.1.16: only on a read without afterPosition
+        return {"thread": thread, "recentRuns": runs,
                 "items": pages, "nextPosition": pages[-1]["position"] if pages else None, "hasMore": more}
 
     if name == "t3_thread_search":
@@ -299,6 +316,10 @@ def _call(state, name, args, access, namespace):
         t = _thread(state, args["threadId"])
         if args.get("modelSelection"):
             _within(access, t)
+            if t.get("pendingBackgroundTasks") and args["modelSelection"] != t.get("modelSelection"):
+                # T3 0.1.16 (ClaudeAdapterV2): a model change would end the session's background work
+                raise Fail("orchestration_error", "Claude is still running background agents or commands, and this model "
+                           "or setting change would end them. Wait for them to finish, or press Stop, then send the message again.")
             state.log({"type": "mcp.t3_thread_configure", **args})
             t["modelSelection"] = args["modelSelection"]
         return {"threadId": t["id"], "modelSelection": t["modelSelection"],
