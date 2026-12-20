@@ -62,6 +62,18 @@ class SlotTest(unittest.TestCase):
         counted = slots([listed(PR_WATCH, watching=True) for _ in range(3)])
         self.assertEqual(counted, {"running": 0, "limit": 3, "free": 3, "parkedOnPullRequestWatch": 3})
 
+    def test_unlimited_mode_reports_null_free_unlimited_true_and_real_counts(self):
+        counted = slots([listed(PR_WATCH), listed(PR_WATCH, TESTS), listed(PR_WATCH, blocked=True),
+                         listed(status="running"), listed(PR_WATCH, title="Giulio's own thread")], limit=0)
+        self.assertEqual(counted, {"running": 3, "limit": 0, "free": None, "unlimited": True,
+                                   "parkedOnPullRequestWatch": 1})
+        parked_only = slots([listed(PR_WATCH, watching=True) for _ in range(3)], limit=0)
+        self.assertEqual(parked_only, {"running": 0, "limit": 0, "free": None, "unlimited": True,
+                                       "parkedOnPullRequestWatch": 3})
+        empty = slots([], limit=0)
+        self.assertEqual(empty, {"running": 0, "limit": 0, "free": None, "unlimited": True,
+                                 "parkedOnPullRequestWatch": 0})
+
     def test_an_id_shaped_task_and_odd_entries(self):
         self.assertTrue(t3_mcp.is_pr_watch({"id": "pull-request-watch:x#1"}))
         self.assertTrue(t3_mcp.is_pr_watch("pull-request-watch:x#1"))

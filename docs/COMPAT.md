@@ -30,6 +30,13 @@ for re-extracting the internal contracts after a break is
 
 Behaviour changes callers may notice (not t3-version related):
 
+- v0.9.0: `T3CTL_MAX_RUNNING=0` disables the running cap (no count gate on
+  `new`; v0.8.0 rejected even the first launch at `0`). In this mode `t3ctl
+  slots` reports `{"running": N, "limit": 0, "free": null, "unlimited": true,
+  "parkedOnPullRequestWatch": M}` with real running and parked counts.
+  Default/positive caps and their `slots` output shape are unchanged; invalid
+  `T3CTL_MAX_RUNNING` values (negative, non-numeric, floats, leading zeros)
+  fail closed with exit 1.
 - v0.8.0 (from a month of agent usage): new `status`, `set-model`, `list
   --tag/--project/--since/--stale`, `--version`, `<command> --help`. Thread
   prefixes match `mcp:launch:` ids without that part, through T3's SQLite when

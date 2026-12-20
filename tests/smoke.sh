@@ -346,6 +346,30 @@ assert_contains "$(cat "$TMP/err")" "$running .kosmi. turns already running (lim
 if "$T3CTL" slots extra 2>/dev/null; then fail "slots takes no arguments"; fi
 ok "slots: the cap's count; a PR-watch-only wait holds no slot, a background wait does"
 
+# T3CTL_MAX_RUNNING=0: unlimited mode (no count gate on new; slots reports limit:0, free:null, unlimited:true)
+out=$(T3CTL_MAX_RUNNING=0 "$T3CTL" slots)
+jq -e --argjson r "$running" '.running == $r and .limit == 0 and .free == null and .unlimited == true and .parkedOnPullRequestWatch == 1' >/dev/null <<<"$out" \
+  || fail "slots at T3CTL_MAX_RUNNING=0 must report limit:0, free:null, unlimited:true and real counts: $out"
+out=$(T3CTL_MAX_RUNNING=0 "$T3CTL" new aikosmo-monorepo "uncapped work" --model codex:gpt-5.6-sol --dispatch-id uncapped-smoke-1)
+utid=$(jq -r .threadId <<<"$out")
+[ -n "$utid" ] && [ "$utid" != null ] || fail "new at T3CTL_MAX_RUNNING=0 must launch without cap gate: $out"
+again=$(T3CTL_MAX_RUNNING=0 "$T3CTL" new aikosmo-monorepo "uncapped work" --model codex:gpt-5.6-sol --dispatch-id uncapped-smoke-1)
+[ "$(jq -r .threadId <<<"$again")" = "$utid" ] && [ "$(jq -r .messageId <<<"$again")" = "$(jq -r .messageId <<<"$out")" ] \
+  || fail "new --dispatch-id stays idempotent at T3CTL_MAX_RUNNING=0"
+"$T3CTL" stop "$utid" >/dev/null
+before=$(mcp_sends)
+for bad in -1 abc unlimited 00 1.5; do
+  if T3CTL_MAX_RUNNING=$bad "$T3CTL" new aikosmo-monorepo "bad cap" --model codex:gpt-5.6-sol 2>"$TMP/err"; then
+    fail "invalid T3CTL_MAX_RUNNING=$bad must not fail open on new"
+  fi
+  assert_contains "$(cat "$TMP/err")" "invalid T3CTL_MAX_RUNNING" "bad T3CTL_MAX_RUNNING message ($bad)"
+  if T3CTL_MAX_RUNNING=$bad "$T3CTL" slots 2>/dev/null; then
+    fail "invalid T3CTL_MAX_RUNNING=$bad must fail on slots"
+  fi
+done
+[ "$(mcp_sends)" -eq "$before" ] || fail "invalid T3CTL_MAX_RUNNING must send nothing over MCP"
+ok "T3CTL_MAX_RUNNING=0: unlimited launches + slots contract; invalid values fail closed"
+
 # ---- 5. ownership guard -----------------------------------------------------
 n_before=$(jq length "$STATE")
 for op in stop interrupt rm; do
@@ -421,7 +445,7 @@ jq -se '.[2].error.code == "not_found" and .[2].error.exit == 3' <<<"$out" >/dev
 set +e; err=$("$T3CTL" --json-errors show no-such-thread 2>&1 >/dev/null); rc=$?; set -e
 [ "$rc" = 3 ] && jq -e '.error.code == "not_found"' <<<"$err" >/dev/null || fail "--json-errors: not_found, exit 3 (rc $rc): $err"
 "$T3CTL" status --help | grep -q "t3ctl status <thread>" || fail "status --help prints its usage"
-[ "$("$T3CTL" --version)" = "t3ctl 0.8.0" ] || fail "--version"
+[ "$("$T3CTL" --version)" = "t3ctl 0.9.0" ] || fail "--version"
 ok "status (batch, background work, error lines), list --stale, set-model, exit codes, --help/--version"
 
 # ---- 8. project add (idempotent) --------------------------------------------
