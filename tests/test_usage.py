@@ -235,7 +235,7 @@ class UsageTest(UsageCase):
             self.assertEqual(out.returncode, 0, (cmd, out.stderr))
             self.assertIn(f't3ctl {cmd}', out.stdout, cmd)
             self.assertNotIn('unknown flag', out.stderr)
-        self.assertEqual(self.run_cli('--version').stdout.strip(), 't3ctl 0.8.0')
+        self.assertEqual(self.run_cli('--version').stdout.strip(), 't3ctl 0.9.0')
 
     def test_last_on_a_running_turn_says_it_is_running(self):
         self.add_thread({'id': 'fresh', 'title': '[test] fresh',
@@ -579,6 +579,143 @@ class McpReadsTest(unittest.TestCase):
         self.assertTrue(self.m.launches({'type': 'command_execution', 'text':
                                          '$ sleep 9\nCommand running in background with ID: bg1. Output is …'}, 'bg1'))
         self.assertFalse(self.m.launches({'type': 'command_execution', 'text': '$ cat bg1.output'}, 'bg1'))
+
+
+class UnlimitedCapTest(UsageCase):
+    """v0.9.0: T3CTL_MAX_RUNNING=0 is truly unlimited; positive/default caps and bad-value fail-closed stay intact."""
+
+    def setUp(self):
+        super().setUp()
+        self.server.state.projects = [{
+            'id': 'project', 'title': 'repo', 'workspaceRoot': '/r',
+            'defaultModelSelection': {'instanceId': 'codex', 'model': 'test'},
+        }]
+        # Add a [test] thread parked only on a PR watch, plus a foreign running thread.
+        self.add_thread({
+            'id': 'parked-pr', 'title': '[test] parked on PR',
+            'pullRequests': [{'number': 42, 'state': 'open', 'watching': True}],
+            'pendingBackgroundTasks': [{'taskId': 'pull-request-watch:github.com/org/repo#42',
+                                        'kind': 'monitor', 'awaited': False}],
+            'runs': [{'id': 'r-pr', 'status': 'waiting', 'userMessageId': 'm-pr'}],
+        })
+        self.add_thread({
+            'id': 'foreign-run', 'title': 'Somebody else',
+            'runs': [{'id': 'r-for', 'status': 'running', 'userMessageId': 'm-for'}],
+        })
+
+    def test_zero_allows_first_and_subsequent_launches_without_count_gate(self):
+        # Remove the seeded running thread first: v0.8.0 rejected even the first launch at 0.
+        del self.server.state.threads[DEEP]
+        calls_before = len(self.mcp_calls())
+        first = self.run_cli('new', 'project', 'first task', env={'T3CTL_MAX_RUNNING': '0'})
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertTrue(json.loads(first.stdout)['threadId'])
+        # No count gate on `new` when unlimited: no t3_thread_list call was made to count slots.
+        self.assertFalse(any(t == 't3_thread_list' for t, _ in self.mcp_calls()[calls_before:]))
+
+        # Launching additional concurrent threads while prior ones are still running also succeeds.
+        for i in range(4):
+            res = self.run_cli('new', 'project', f'task {i}', env={'T3CTL_MAX_RUNNING': '0'})
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_slots_in_unlimited_mode_reports_real_running_and_parked_counts(self):
+        # DEEP is awaiting a background command (counts as 1 running); parked-pr is PR-watch-only (1 parked);
+        # foreign-run is untagged (not counted).
+        out = self.run_cli('slots', env={'T3CTL_MAX_RUNNING': '0'})
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(json.loads(out.stdout), {
+            'running': 1, 'limit': 0, 'free': None, 'unlimited': True,
+            'parkedOnPullRequestWatch': 1,
+        })
+        # After launching another tagged thread at 0, slots reflects the updated running count.
+        launched = self.run_cli('new', 'project', 'extra work', env={'T3CTL_MAX_RUNNING': '0'})
+        self.assertEqual(launched.returncode, 0, launched.stderr)
+        out2 = self.run_cli('slots', env={'T3CTL_MAX_RUNNING': '0'})
+        self.assertEqual(out2.returncode, 0, out2.stderr)
+        self.assertEqual(json.loads(out2.stdout), {
+            'running': 2, 'limit': 0, 'free': None, 'unlimited': True,
+            'parkedOnPullRequestWatch': 1,
+        })
+
+    def test_default_empty_and_positive_caps_preserve_behavior_and_slots_shape(self):
+        env_unset = {k: v for k, v in self.env.items() if k != 'T3CTL_MAX_RUNNING'}
+        res_unset = subprocess.run(['bash', CLI, 'slots'], text=True, capture_output=True, env=env_unset, timeout=60)
+        self.assertEqual(res_unset.returncode, 0, res_unset.stderr)
+        self.assertEqual(json.loads(res_unset.stdout), {
+            'running': 1, 'limit': 3, 'free': 2, 'parkedOnPullRequestWatch': 1,
+        })
+        # Empty string falls back to default 3 (never fails open).
+        res_empty = self.run_cli('slots', env={'T3CTL_MAX_RUNNING': ''})
+        self.assertEqual(res_empty.returncode, 0, res_empty.stderr)
+        self.assertEqual(json.loads(res_empty.stdout), {
+            'running': 1, 'limit': 3, 'free': 2, 'parkedOnPullRequestWatch': 1,
+        })
+        # Positive cap still refuses with exit 5 and byte-identical sentence.
+        refused = self.run_cli('new', 'project', 'blocked', env={'T3CTL_MAX_RUNNING': '1'})
+        self.assertEqual(refused.returncode, 5, refused.stderr)
+        self.assertEqual(refused.stderr.strip(),
+                         't3ctl: 1 [test] turns already running (limit 1) — finish or interrupt one '
+                         'first, or raise T3CTL_MAX_RUNNING')
+
+    def test_unlimited_mode_preserves_other_guardrails_and_idempotency(self):
+        # 1. T3CTL_ALLOW_FULL_ACCESS=0 still blocks --full-access.
+        blocked_fa = self.run_cli('new', 'project', 'x', '--full-access',
+                                  env={'T3CTL_MAX_RUNNING': '0', 'T3CTL_ALLOW_FULL_ACCESS': '0'})
+        self.assertEqual(blocked_fa.returncode, 1)
+        self.assertIn('disabled on this deployment', blocked_fa.stderr)
+
+        # 2. T3CTL_DENY_ORIGINS still blocks denied lanes.
+        blocked_orig = self.run_cli('new', 'project', 'x', env={
+            'T3CTL_MAX_RUNNING': '0', 'T3CTL_DENY_ORIGINS': 'webhook:auto-demo',
+            'HERMES_SESSION_PLATFORM': 'webhook', 'HERMES_SESSION_CHAT_ID': 'webhook:auto-demo:d1',
+        })
+        self.assertEqual(blocked_orig.returncode, 1)
+        self.assertIn('not available from this lane', blocked_orig.stderr)
+
+        # 3. T3CTL_DEFAULT_MODE still prevents --mode override.
+        blocked_mode = self.run_cli('new', 'project', 'x', '--mode', 'approval-required', env={
+            'T3CTL_MAX_RUNNING': '0', 'T3CTL_ALLOW_FULL_ACCESS': '1', 'T3CTL_DEFAULT_MODE': 'full-access',
+        })
+        self.assertEqual(blocked_mode.returncode, 1)
+        self.assertIn('fixes the mode of new threads', blocked_mode.stderr)
+
+        # 4. --dispatch-id idempotency still returns the same thread/message without re-sending.
+        dispatched_before = len(self.server.state.dispatched)
+        first = self.run_cli('new', 'project', 'idempotent task', '--dispatch-id', 'unlim-idem-001',
+                             env={'T3CTL_MAX_RUNNING': '0'})
+        self.assertEqual(first.returncode, 0, first.stderr)
+        r1 = json.loads(first.stdout)
+        after_first = len(self.server.state.dispatched)
+        replay = self.run_cli('new', 'project', 'idempotent task', '--dispatch-id', 'unlim-idem-001',
+                              env={'T3CTL_MAX_RUNNING': '0'})
+        self.assertEqual(replay.returncode, 0, replay.stderr)
+        r2 = json.loads(replay.stdout)
+        self.assertEqual((r2['threadId'], r2['messageId']), (r1['threadId'], r1['messageId']))
+        self.assertEqual(len(self.server.state.dispatched), after_first)
+        self.assertGreater(after_first, dispatched_before)
+
+    def test_bad_max_running_values_fail_closed_and_dispatch_nothing(self):
+        # Even with zero running tagged threads, invalid values must never fail open.
+        del self.server.state.threads[DEEP]
+        bad_values = ['-1', '-0', '+1', 'abc', 'unlimited', 'null', '1.5', '00', '01', ' 0', '0 ', ' ']
+        for bad in bad_values:
+            with self.subTest(bad=bad):
+                before = len(self.server.state.dispatched)
+                new_res = self.run_cli('new', 'project', 'should fail', env={'T3CTL_MAX_RUNNING': bad})
+                self.assertEqual(new_res.returncode, 1, (bad, new_res.stdout, new_res.stderr))
+                self.assertIn('invalid T3CTL_MAX_RUNNING', new_res.stderr)
+                self.assertEqual(len(self.server.state.dispatched), before)
+
+                slots_res = self.run_cli('slots', env={'T3CTL_MAX_RUNNING': bad})
+                self.assertEqual(slots_res.returncode, 1, (bad, slots_res.stdout, slots_res.stderr))
+                self.assertIn('invalid T3CTL_MAX_RUNNING', slots_res.stderr)
+
+        # --json-errors emits structured JSON error for invalid T3CTL_MAX_RUNNING too.
+        js = self.run_cli('--json-errors', 'slots', env={'T3CTL_MAX_RUNNING': '-1'})
+        self.assertEqual(js.returncode, 1)
+        err = json.loads(js.stderr.strip().splitlines()[-1])['error']
+        self.assertEqual((err['code'], err['exit']), ('error', 1))
+        self.assertIn('invalid T3CTL_MAX_RUNNING', err['message'])
 
 
 if __name__ == '__main__':

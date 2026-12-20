@@ -27,6 +27,7 @@ t3ctl list [--unarchived|--active|--all]  # threads + status (JSONL); bare = the
      [--tag] [--project P] [--since 2d]  # only tagged / one project / recently updated: much faster
 t3ctl status <thread>... [--stale 30m]  # what each thread is doing NOW, one JSON line each (below)
 t3ctl list --active --stale 30m      # the stuck ones: active, no activity for 30m (status lines)
+t3ctl slots                          # running/parked slot count (limit:0 + unlimited:true when uncapped)
 t3ctl set-model <thread> [<instanceId> <model> [opt=value ...]]   # e.g. claudeAgent claude-opus-5-5 effort=high
 t3ctl new <project> "<prompt>" [--title T] [--plan] [--model M] [--dispatch-id ID]
 t3ctl say <thread> --prompt-file <path|-> --expect-turn <turnId> [--execute] [--model M]   # follow-up turn
@@ -250,8 +251,9 @@ create the hermes cron yourself and tell the user what you scheduled.
   (`T3CTL_DEFAULT_MODE`) decides, and `new` output says which mode you got.
   Only when the default is approval-required and the user explicitly asks
   for an unattended thread do you add `--full-access`.
-- One thread per task; don't retry a failed `new` in a loop (there is a
-  running-threads cap and it exists to stop exactly that). When `new` is
+- One thread per task; don't retry a failed `new` in a loop (boxes with a
+  positive `T3CTL_MAX_RUNNING` enforce a running-threads cap; `0` disables the
+  cap and `t3ctl slots` shows `unlimited: true`). When `new` is
   refused because the cap is full (exit 5) and the work cannot wait, send the
   brief with `say` into an IDLE tagged thread that has finished its own task
   (`t3ctl status <id>`: `active` false). Start the message by saying the

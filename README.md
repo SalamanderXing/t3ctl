@@ -129,8 +129,11 @@ ceiling `T3CTL_MCP_ACCESS` — `auto` while `T3CTL_ALLOW_FULL_ACCESS=0`.
   tag; `--full-access` must be spelled out;
   `new` refuses at `T3CTL_MAX_RUNNING` running tagged turns (a turn `waiting` only on a
   watched PR, with no background task and no thread wait, holds no slot; `t3ctl slots` prints
-  the same count as `{running, limit, free, parkedOnPullRequestWatch}`); `stop`/
-  `interrupt`/`rm` refuse untagged threads without `--force`; `say` inherits
+  the same count as `{running, limit, free, parkedOnPullRequestWatch}`). Setting
+  `T3CTL_MAX_RUNNING=0` disables the running cap (no count gate on `new`; `t3ctl slots`
+  reports `{running, limit: 0, free: null, unlimited: true, parkedOnPullRequestWatch}` with
+  real running and parked counts). Invalid `T3CTL_MAX_RUNNING` values fail closed (exit 1).
+  `stop`/`interrupt`/`rm` refuse untagged threads without `--force`; `say` inherits
   the target thread's mode.
 - **Tokens always expire** (30 d), hence the weekly rotation of both, each
   with a pre-swap probe on its own path and a post-swap revoke.

@@ -43,7 +43,7 @@ T3CTL_TOKEN_LABEL=t3ctl
 # refuse other threads without --force, and the callback approver only acts
 # inside these threads.
 T3CTL_TAG="[agent]"
-T3CTL_MAX_RUNNING=3
+T3CTL_MAX_RUNNING=3   # max concurrent tagged running turns (0 = unlimited)
 
 # How a session calls the agent back. The binary name appears in the prompt
 # footer and in the approver's match rule; a symlink with this name is

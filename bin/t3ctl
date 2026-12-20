@@ -36,14 +36,14 @@
 #     --full-access / a full-access default only exist when
 #     T3CTL_ALLOW_FULL_ACCESS=1 (default).
 #   - new refuses while >= T3CTL_MAX_RUNNING tagged turns are already running (a turn waiting
-#     only on a PR watch does not count; `t3ctl slots` prints the same count).
+#     only on a PR watch does not count; `t3ctl slots` prints the same count; 0 = unlimited).
 #   - stop/interrupt/rm refuse threads not titled "$T3CTL_TAG …" without
 #     --force (those are the owner's own sessions, not ours to kill).
 #   - T3CTL_DENY_ORIGINS refuses every command from listed Hermes session
 #     origins (unattended webhook lanes), see origin_gate below.
 #   - say --expect-turn refuses once the thread moved past the turn read.
 set -uo pipefail
-T3CTL_VERSION=0.8.0
+T3CTL_VERSION=0.9.0
 
 # Exit codes (also in usage and README). A caller can branch on these instead
 # of matching English; with --json-errors (or T3CTL_JSON_ERRORS=1) the error
@@ -159,7 +159,8 @@ t3ctl — drive T3 Code sessions (JSON/JSONL output)
                                           thread, print its current selection
   t3ctl slots                             the running cap's count as `new` checks it:
                                           {running, limit, free, parkedOnPullRequestWatch}
-                                          (a turn waiting only on a PR watch holds no slot)
+                                          (or limit:0, free:null, unlimited:true when
+                                          T3CTL_MAX_RUNNING=0; a PR-watch-only wait holds no slot)
   t3ctl new <project> "<prompt>" [opts]   create thread + start first turn
         [--title T] [--plan | --execute] [--prompt-file path|-] [--model M] [--mode M | --full-access]
         [--dispatch-id ID]
@@ -746,11 +747,21 @@ send_message() { # $1 thread id, $2 text, $3 dispatch id → MCP send receipt
     | mcp call t3_thread_send - --retry
 }
 
+# T3CTL_MAX_RUNNING must be a canonical non-negative integer (0 = unlimited).
+# Validate explicitly so bad values fail closed instead of bypassing the cap
+# or breaking jq/arithmetic later.
+check_max_running() {
+  [[ $MAX_RUNNING =~ ^(0|[1-9][0-9]*)$ ]] \
+    || die "invalid T3CTL_MAX_RUNNING '$MAX_RUNNING' (expected a non-negative integer; 0 = unlimited)"
+}
+
 # The running cap's count, shared by `new` and `slots`: $TAG threads whose run is active
 # ($ACTIVE_STATUSES), except a turn that is `waiting` on nothing but a watched PR (no pending
 # background task, not blocked on a thread wait). Such a turn can sit parked until the PR closes;
 # counting it let one PR watch hold a coding slot for days. It counts again once it runs.
+# When T3CTL_MAX_RUNNING=0 (unlimited), report limit:0, free:null, unlimited:true with real counts.
 slot_counts() {
+  check_max_running
   local rows
   rows=$(mcp threads --all-projects --statuses "$ACTIVE_STATUSES" --title-contains "$TAG") || return $?
   jq -c --arg tag "$TAG" --argjson limit "$MAX_RUNNING" '
@@ -758,8 +769,13 @@ slot_counts() {
     | ($ours | map(select(.session.status == "waiting" and (.watchingPullRequest == true)
                           and ((.pendingBackgroundTasks // 0) == 0) and (.blockedOnThreadWait != true)))) as $parked
     | (($ours | length) - ($parked | length)) as $running
-    | {running: $running, limit: $limit, free: ([$limit - $running, 0] | max),
-       parkedOnPullRequestWatch: ($parked | length)}' <<<"$rows"
+    | if $limit == 0 then
+        {running: $running, limit: 0, free: null, unlimited: true,
+         parkedOnPullRequestWatch: ($parked | length)}
+      else
+        {running: $running, limit: $limit, free: ([$limit - $running, 0] | max),
+         parkedOnPullRequestWatch: ($parked | length)}
+      end' <<<"$rows"
 }
 
 cmd_status() {
@@ -856,12 +872,14 @@ cmd_new() {
   [ -n "$project" ] && [ -n "$prompt" ] || die "usage: t3ctl new <project> \"<prompt>\""
   [ "$mode" = full-access ] && [ -z "$explicit" ] && die "full-access needs --full-access"
 
+  check_max_running
   check_ceiling "$mode"
   resolve_project "$project"
   [ -n "$dispatch_id" ] || dispatch_id=$(uuid)
   begin_dispatch new "$PID" "$dispatch_id"
   # An accepted replay of a dispatch that already passed the cap returns that same work.
-  if [ -z "$REPLAY" ]; then
+  # T3CTL_MAX_RUNNING=0 disables the running cap (no count gate on new).
+  if [ -z "$REPLAY" ] && [ "$MAX_RUNNING" != 0 ]; then
     local running
     running=$(slot_counts) || exit $?
     running=$(jq '.running' <<<"$running")
